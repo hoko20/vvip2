@@ -125,9 +125,19 @@ final class SLMultitaskDock: NSObject, ObservableObject {
     }
 
     /// 折叠/展开（保留触点反馈，统一走 layout）。
+    /// 箭头固定在 dock 顶部：切换时高度会变，这里用旧 top 反推新 midY，
+    /// 让顶部箭头保持同一屏幕位置，不会跟着中心点上下跳。
     func toggleCollapse() {
+        let oldFrame = container?.frame
         isCollapsed.toggle()
+        if let oldFrame, let window {
+            let newHeight = frame(isHidden: false, midY: oldFrame.midY,
+                                  in: window.bounds, safe: window.safeAreaInsets).height
+            dockOriginY = oldFrame.origin.y + newHeight / 2
+        }
         haptic()
+        // 同步落位：上面已按旧 top 反推新 midY，直接 layout 才能让顶部箭头
+        // 在切换瞬间完全不动；SwiftUI 侧仍对 isCollapsed 做内容动画。
         layout()
     }
 
@@ -316,7 +326,8 @@ final class SLMultitaskDock: NSObject, ObservableObject {
                           width: size.width, height: size.height)
         }
         // 收缩态保留所有 app 图标（能看到有哪些窗口），只收起功能按钮；
-        // 展开态 = minimizeAll + 全部图标 + 隐藏 + 折叠箭头。
+        // 展开态 = 顶部折叠箭头 + minimizeAll + 全部图标 + 隐藏按钮。
+        // 箭头固定在顶部，按钮数仍按 1 / 3 计算，保证两种状态高度差正确。
         // 旧实现收缩时 iconCount=0，图标全没了，看起来像 dock 坏了——不直观。
         let iconCount = apps.count
         let buttons = isCollapsed ? 1 : 3
@@ -585,6 +596,20 @@ struct SLMultitaskDockView: View {
 
     private var expandedBody: some View {
         VStack(spacing: 6) {
+            // 折叠/展开箭头固定在最上面：点击同一个按钮切换，
+            // 收起时显示 ↑，展开时变成 ↓，但位置始终不变。
+            Button {
+                dock.toggleCollapse()
+            } label: {
+                Image(systemName: dock.isCollapsed ? "chevron.up" : "chevron.down")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 34, height: 30)
+                    .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(dock.isCollapsed ? "展开快捷栏" : "收缩快捷栏")
+
             if !dock.isCollapsed {
                 Button {
                     dock.minimizeAll()
@@ -661,7 +686,7 @@ struct SLMultitaskDockView: View {
             }
 
             // 隐藏到边缘：对齐 LC 的 hideDockToSide，与折叠（收成一条）是两种不同状态。
-            // 收缩态收起功能按钮，只留图标和展开箭头，展开后这些功能再回来。
+            // 收缩态收起功能按钮，只留图标和顶部展开箭头，展开后这些功能再回来。
             if !dock.isCollapsed {
                 Button {
                     dock.hideDock()
@@ -675,18 +700,6 @@ struct SLMultitaskDockView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("隐藏到边缘")
             }
-
-            Button {
-                dock.toggleCollapse()
-            } label: {
-                Image(systemName: dock.isCollapsed ? "chevron.up" : "chevron.down")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 34, height: 30)
-                    .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(dock.isCollapsed ? "展开快捷栏" : "收缩快捷栏")
         }
             .padding(.vertical, 9)
             .frame(width: 76)
