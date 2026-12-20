@@ -137,6 +137,21 @@ enum AccountArchiveStore {
         !allDocumentURLs().isEmpty
     }
 
+    /// Documents 里能成功解码的授权文件对应的 Apple ID（归一化小写）。
+    ///
+    /// 重装检测用它判断哪些账号是用户有意保留的：只要授权文件还在，说明用户
+    /// 希望冷启动恢复这个账号，那么它的 Keychain 密码和保险库条目也必须一起保留，
+    /// 否则就会出现「账号恢复了、密码没了」的半登录状态，自动续期直接失效。
+    static func restorableAppleIDs() -> Set<String> {
+        let ids = allDocumentURLs().compactMap { url -> String? in
+            guard let data = try? Data(contentsOf: url),
+                  let archive = try? decode(data),
+                  !archive.appleID.isEmpty else { return nil }
+            return archive.appleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        }
+        return Set(ids)
+    }
+
     static func encode(_ archive: AccountArchive) throws -> Data {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601

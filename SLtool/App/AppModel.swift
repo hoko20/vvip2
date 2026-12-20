@@ -340,6 +340,9 @@ final class AppModel: ObservableObject {
 
         refreshCacheSize()
         refreshVault()
+        // 冷启动后台校验一次账号状态：以前 sessionCheck 一直是 .unknown，
+        // 设置页徽章每次重启都显示「未验证」，必须手动点「校验授权」才变。
+        Task { [weak self] in await self?.verifySessionOnLaunch() }
         // 只在授权状态已确定时排程；首次启动会弹一次通知授权，之后静默重排。
         Task { await ExpiryNotificationService.reschedule(apps: installed) }
     }
@@ -912,6 +915,22 @@ final class AppModel: ObservableObject {
         LogStore.shared.info("已导入账号授权：\(archive.appleID)，点「校验」确认是否仍有效")
     }
 
+    /// 冷启动后台校验账号状态，避免重启后徽章一直停在「未验证」。
+    /// 令牌已过期且本机没有票据/密码时不打网络请求，直接给出可操作提示。
+    private func verifySessionOnLaunch() async {
+        guard let current = account, sessionCheck == .unknown else { return }
+        if current.session.isExpired {
+            let canRenew = current.session.hasGrandSlamTicket
+                || CredentialVault.hasSavedCredential(for: current.account.appleID)
+            if !canRenew {
+                sessionCheck = .invalid("令牌已过期，请重新登录一次")
+                LogStore.shared.info("冷启动跳过账号校验：令牌已过期且本机没有票据/密码")
+                return
+            }
+        }
+        await verifySession()
+    }
+
     /// 用云端账号信息校验令牌是否还有效。
     /// 手动点「校验」时走完整续期：令牌过期会先用本机凭据静默重登，再报最终结果。
     func verifySession() async {
@@ -928,6 +947,14 @@ final class AppModel: ObservableObject {
             _ = applySession(account: result.account, session: result.session, base: current)
             sessionCheck = .valid
         } catch {
+            // Apple 限流是临时窗口（-22411），不能把账号标成失效：
+            // 保留「未验证」，稍后再试，避免用户被误导去重新登录。
+            if AuthService.isRateLimited(error) {
+                sessionCheck = .unknown
+                banner = "Apple 暂时限流，账号状态稍后再校验"
+                LogStore.shared.warn("账号状态校验遇到限流，保留未验证状态：\(error.localizedDescription)")
+                return
+            }
             // 校验失败且确认是 1100：先尝试静默重登；没有凭据才把状态标成失效
             if AuthService.isSessionExpired(error) {
                 do {
@@ -935,6 +962,12 @@ final class AppModel: ObservableObject {
                     sessionCheck = .valid
                     return
                 } catch {
+                    if AuthService.isRateLimited(error) {
+                        sessionCheck = .unknown
+                        banner = "Apple 暂时限流，账号状态稍后再校验"
+                        LogStore.shared.warn("静默重登遇到限流，保留未验证状态：\(error.localizedDescription)")
+                        return
+                    }
                     sessionCheck = .invalid(error.localizedDescription)
                     LogStore.shared.warn("账号授权校验失败：\(error.localizedDescription)")
                     return

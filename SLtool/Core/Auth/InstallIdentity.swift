@@ -28,24 +28,32 @@ enum InstallIdentity {
         // 丢失/漂移（系统清理偏好、升级写入失败），也绝不能清空保险库和密码——
         // 否则用户「上次登录过、这次更新后」凭据全没，自动续期随之失效，
         // 表现就是账号还在（从授权文件恢复）、但显示未保存密码/已保存账号 0。
-        if let vaultID, (current ?? "") != vaultID, !supportExists {
-            // 沙盒被清空、Keychain 还留着上一个安装的数据 ⇒ 重装
-            AccountVault.clearAll()
-            CredentialVault.clear()
+        let isReinstall = (vaultID != nil && (current ?? "") != vaultID && !supportExists) || legacyReinstall
+        if isReinstall {
+            // 有授权文件的账号 = 用户有意在重装后恢复的账号：密码和保险库条目必须一起留。
+            // 只清掉没有授权文件的陈旧账号，避免「账号恢复了、密码没了」的半登录状态。
+            let keepIDs = AccountArchiveStore.restorableAppleIDs()
+            cleanStaleCredentials(keeping: keepIDs)
             installID = UUID().uuidString
-            LogStore.shared.info("检测到重新安装：已清理上一个安装残留的账号凭据（证书保留用于续签）")
-        } else if legacyReinstall {
-            // 0.6.112 及更早没有安装标记；升级后第一次启动时用「沙盒目录是否存在」
-            // 区分「覆盖更新」和「卸载重装」。更新会保留 Application Support，
-            // 重装则是全新的空沙盒。
-            AccountVault.clearAll()
-            CredentialVault.clear()
-            installID = UUID().uuidString
-            LogStore.shared.info("检测到重新安装（旧版本无安装标记）：已清理残留账号凭据")
+            LogStore.shared.info("检测到重新安装：保留 \(keepIDs.count) 个有授权文件的账号凭据，清理其余陈旧账号（证书保留用于续签）")
         } else {
             installID = current ?? vaultID ?? UUID().uuidString
         }
         defaults.set(installID, forKey: key)
         AccountVault.setInstallID(installID)
+    }
+
+    /// 按账号清理 Keychain 凭据：只删没有授权文件的账号。
+    /// 授权文件还在说明用户要恢复这个账号，它的密码必须一起保留，
+    /// 否则冷启动从 Documents 恢复账号后，自动续期会因为「没有保存密码」直接失败。
+    private static func cleanStaleCredentials(keeping keepIDs: Set<String>) {
+        for entry in AccountVault.all() {
+            let id = entry.appleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if keepIDs.contains(id) { continue }
+            AccountVault.remove(appleID: entry.appleID)
+        }
+        for id in CredentialVault.allAppleIDs() where !keepIDs.contains(id) {
+            CredentialVault.delete(appleID: id)
+        }
     }
 }

@@ -94,6 +94,26 @@ enum CredentialVault {
         load(preferredAppleID: appleID) != nil
     }
 
+    /// 列出本机保存过密码的全部 Apple ID（归一化小写）。
+    /// 重装检测靠它按账号选择性清理：有授权文件的账号保留，没有的才清掉。
+    static func allAppleIDs() -> [String] {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrSynchronizable as String: false,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll
+        ]
+        var item: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
+              let dicts = item as? [[String: Any]] else { return [] }
+        return dicts.compactMap { dict -> String? in
+            guard let raw = dict[kSecAttrAccount as String] as? String else { return nil }
+            let id = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return id.isEmpty ? nil : id
+        }
+    }
+
     /// 删除单个账号的旧式密码项。退出登录时只清当前账号，
     /// 保险库里其它账号的凭据要保留，否则切账号还得重新输密码。
     static func delete(appleID: String) {
