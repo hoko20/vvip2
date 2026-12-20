@@ -138,7 +138,9 @@ final class AuthService {
         }
         func isFingerprintRejected(_ error: Error) -> Bool {
             guard let code = Self.serverErrorCode(error) else { return false }
-            return code == -22421 || code == -22411 || code == -22410
+            // -22411 是 Apple 的限流（SideSign GrandSlamAuthErrorCodes.rateLimited），
+            // 不是「指纹被拒」。限流期间换指纹 = 再打一次认证，只会把窗口越推越长。
+            return code == -22421 || code == -22410
         }
 
         var anisette = try await AnisetteService.shared.fetch(settings: settings, scope: .renew)
@@ -155,12 +157,16 @@ final class AuthService {
             LogStore.shared.info("令牌预检通过（新 Anisette）：原令牌仍有效，跳过重登，无需验证码")
             return (stillValid, probe)
         } catch {
+            // 限流：立刻停止，别再往下打票据/密码认证（那只会继续消耗配额、延长窗口）。
+            if Self.isRateLimited(error) {
+                LogStore.shared.warn("令牌预检命中 Apple 限流（-22411），停止后续认证请求")
+                throw Self.rateLimitError()
+            }
             LogStore.shared.warn("令牌续期预检未通过，继续票据/密码重登：\(error.localizedDescription)")
-            // ★ 关键：Apple 常把「这份指纹被临时拒绝」伪装成 1100（session has expired）。
-            // 用户手动点「校验」之所以成功，正是因为它换了 .verify 那份没被污染的指纹。
-            // 因此 1100 也必须触发换指纹重试——等价于后台自动做了一次手动校验。
-            // 若 token 真的过期，换指纹重试仍会 1100，随后照常降级票据/密码链路，无副作用。
-            if isFingerprintRejected(error) || Self.isSessionExpired(error) {
+            // 只对真正的指纹拒绝（-22421/-22410）换指纹重试。
+            // 1100（session has expired）不在这里：换指纹救不了真过期，只会多打一次
+            // 认证请求、加速 Apple 限流，随后照常降级票据/密码链路即可。
+            if isFingerprintRejected(error) {
                 AnisetteService.shared.discardRejected(scope: .renew)
                 if let fresh = try? await freshAnisette() {
                     anisette = fresh
@@ -190,6 +196,11 @@ final class AuthService {
                 LogStore.shared.info("长效票据续期成功（免密码、免验证码）")
                 return (account, renewed)
             } catch {
+                // 限流：票据刷新返回 -22411 时不再换指纹重试，也不再降级密码重登。
+                if Self.isRateLimited(error) {
+                    LogStore.shared.warn("长效票据续期命中 Apple 限流（-22411），停止后续认证请求")
+                    throw Self.rateLimitError()
+                }
                 LogStore.shared.warn("长效票据续期失败，降级为密码重登：\(error.localizedDescription)")
                 if isFingerprintRejected(error) || AuthService.isSessionExpired(error) {
                     AnisetteService.shared.discardRejected(scope: .renew)
@@ -233,6 +244,10 @@ final class AuthService {
             LogStore.shared.info("静默续期成功：\(auth.account.appleID)")
             return (auth.account, auth.session)
         } catch {
+            if Self.isRateLimited(error) {
+                LogStore.shared.warn("静默续期命中 Apple 限流（-22411），停止换指纹重试")
+                throw Self.rateLimitError()
+            }
             LogStore.shared.warn("静默续期失败：\(error.localizedDescription)")
             if isFingerprintRejected(error) || AuthService.isSessionExpired(error) {
                 AnisetteService.shared.discardRejected(scope: .renew)
@@ -271,9 +286,33 @@ final class AuthService {
     }
 
     /// Apple 对当前认证会话 / 设备指纹的临时拒绝，换一份 Anisette 值得重试一次。
+    /// -22411 不在这里：它是服务端限流（rateLimited），换指纹无效且会加剧限流。
     private static func isAuthRetryable(_ error: Error) -> Bool {
         guard let code = serverErrorCode(error) else { return false }
-        return code == -22421 || code == -22411 || code == -22410
+        return code == -22421 || code == -22410
+    }
+
+    /// Apple 认证限流：`-22411` = `GrandSlamAuthErrorCodes.rateLimited`，
+    /// 文案通常是 "This action cannot be completed at this time (-22411)"。
+    /// 限流是账号/IP 维度的临时窗口，换指纹、换节点重试都无效，只会继续消耗配额。
+    /// 正确做法是停止重试，明确告诉用户等 1–2 分钟再试。
+    static func isRateLimited(_ error: Error) -> Bool {
+        if let code = serverErrorCode(error), code == -22411 { return true }
+        let raw = error.localizedDescription
+        return raw.contains("(-22411)")
+            || raw.localizedCaseInsensitiveContains("too many attempts")
+            || raw.localizedCaseInsensitiveContains("rate limit")
+    }
+
+    /// 限流统一的用户提示：明确「等待」而不是诱导重新登录。
+    /// 限流是账号/IP 维度的临时窗口，此时任何认证（包括重新登录）都会被拒，
+    /// 反复点、换节点、换设备信息只会延长窗口。
+    private static func rateLimitError() -> Error {
+        SLToolError.message("""
+        Apple 认证服务暂时限流（-22411），短时间内请求太频繁。
+        请等 1–2 分钟后再续签；连续点续签、换节点或频繁改设备信息都会延长限流窗口。
+        账号、证书和已安装应用都不会丢，不需要重新登录。
+        """)
     }
 
     /// 这条错误是不是「令牌过期」。
@@ -349,7 +388,11 @@ final class AuthService {
 
     static func localize(_ error: Error) -> Error {
         let raw = error.localizedDescription
-        if let code = serverErrorCode(error), code == -22421 || code == -22411 || code == -22410 {
+        // -22411 是服务端限流，不是指纹被拒：换设备信息/换节点无效，还会延长窗口。
+        if isRateLimited(error) {
+            return rateLimitError()
+        }
+        if let code = serverErrorCode(error), code == -22421 || code == -22410 {
             return SLToolError.message("""
             Apple 暂时拒绝了这次登录（\(code)）。账号密码没有错，不用改。
             程序已自动换设备信息重试过；若仍失败，等 1–2 分钟、换网络或到「Anisette 服务器」更换节点后重试。

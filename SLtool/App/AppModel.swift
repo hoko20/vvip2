@@ -1898,7 +1898,10 @@ final class AppModel: ObservableObject {
         } catch {
             LogStore.shared.warn("自动续期失败：\(error.localizedDescription)")
             let raw = error.localizedDescription
-            if raw.contains("双重验证") || raw.contains("验证码")
+            // 只认「账号本身需要 2FA」的精确文案。旧实现用宽泛的 `contains("验证码")` 匹配，
+            // 把「没有保存密码…重新登录并完成验证码」和限流提示都误判成两步验证，
+            // 弹出误导提示让用户以为必须重新登录（其实限流只要等窗口过去即可）。
+            if raw.contains("需要双重验证") || raw.contains("requires two-factor")
                 || raw.localizedCaseInsensitiveContains("2fa")
                 || raw.localizedCaseInsensitiveContains("two-factor") {
                 // 后台不能代替用户输入验证码，提前把话说清楚，避免自动化里反复重试。
@@ -1910,7 +1913,7 @@ final class AppModel: ObservableObject {
                 账号、证书和已安装应用都不会丢。
                 """)
             }
-            // AuthService 已经把「没有票据/没有密码」翻成了完整中文说明，直接透传。
+            // AuthService 已经把「限流 / 没有票据 / 没有密码」翻成了准确中文说明，直接透传。
             if error is SLToolError { throw error }
             throw SLToolError.message("""
             登录会话已过期，自动续期未成功：\(error.localizedDescription)。
