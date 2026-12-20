@@ -118,6 +118,15 @@ struct SignInView: View {
     @State private var activeSheet: SheetKind?
     @FocusState private var focused: Bool
 
+    /// 「重新登录」入口预填当前 Apple ID：用户只需输一次密码即可把凭据写回钥匙串。
+    /// 用不可变 let 存储，写法与项目里已编译通过的 StoreSignInView(prefill:) 一致。
+    private let prefillAppleID: String?
+
+    /// 默认 nil 保持所有现有 `SignInView()` 调用点不变；仅「重新登录」入口传值。
+    init(prefillAppleID: String? = nil) {
+        self.prefillAppleID = prefillAppleID
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -172,6 +181,10 @@ struct SignInView: View {
             .onAppear {
                 model.refreshVault()
                 vaultEntries = model.vaultEntries
+                // 预填只在字段为空时写入：用户已手动输入就不覆盖。
+                if let prefill = prefillAppleID, !prefill.isEmpty, vm.appleID.isEmpty {
+                    vm.appleID = prefill
+                }
             }
             .sheet(item: $activeSheet) { kind in
                 switch kind {

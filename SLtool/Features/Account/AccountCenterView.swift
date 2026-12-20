@@ -13,6 +13,8 @@ struct AccountCenterView: View {
     @EnvironmentObject private var model: AppModel
 
     @State private var showSignIn = false
+    /// 仅「重新登录」入口预填当前 Apple ID；普通登录入口保持 nil。
+    @State private var signInPrefill: String?
     @State private var showImporter = false
     @State private var showArchiveContent = false
     @State private var showPlain = false
@@ -97,7 +99,7 @@ struct AccountCenterView: View {
             Task { await importFile(result) }
         }
         .sheet(isPresented: $showSignIn) {
-            SignInView()
+            SignInView(prefillAppleID: signInPrefill)
                 .environmentObject(model)
         }
         .overlay {
@@ -205,11 +207,22 @@ struct AccountCenterView: View {
                                 .buttonStyle(.plain)
                             }
                         } else {
-                            SLRow(icon: "key.slash",
-                                  tint: Color.secondary,
-                                  title: "自动续期密码",
-                                  subtitle: "未保存，令牌过期时需要重新登录一次",
-                                  showsChevron: false)
+                            // 未保存密码：这里给一个明确的「重新登录」入口，预填当前 Apple ID，
+                            // 用户只需再输一次密码即可把凭据写回钥匙串，恢复自动续期。
+                            HStack(spacing: 12) {
+                                SLRow(icon: "key.slash",
+                                      tint: Color.secondary,
+                                      title: "自动续期密码",
+                                      subtitle: "未保存，令牌过期时需要重新登录一次",
+                                      showsChevron: false)
+                                Button("重新登录") {
+                                    signInPrefill = account.account.appleID
+                                    showSignIn = true
+                                }
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(SLTheme.accentDeep)
+                                .buttonStyle(.plain)
+                            }
                         }
 
                         Divider()
@@ -237,6 +250,7 @@ struct AccountCenterView: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                         Button {
+                            signInPrefill = nil
                             showSignIn = true
                         } label: {
                             Label("登录 Apple ID", systemImage: "person.crop.circle.badge.plus")
