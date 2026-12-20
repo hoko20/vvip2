@@ -473,17 +473,28 @@ struct SLMultitaskDockView: View {
     @State private var dragOffset = CGSize.zero
 
     var body: some View {
+        // 双层结构对齐 LC MultitaskDockSwiftView：
+        // 外层（本 ZStack）frame 固定，只挂 DragGesture —— 手势坐标系稳定；
+        // 内层只做 .offset 跟手渲染，不挂任何手势。
+        // 旧实现把手势和 .offset 挂在同一个视图上：拖动时 offset 移动了视图，
+        // 手势的 local 坐标系跟着漂，translation 每帧重算形成反馈回路，位移越大
+        // （拖到屏幕中间）抖得越厉害。分离两层后坐标系不再漂移。
         ZStack {
-            if dock.isDockHidden {
-                peekBody
-            } else {
-                expandedBody
+            ZStack {
+                if dock.isDockHidden {
+                    peekBody
+                } else {
+                    expandedBody
+                }
             }
+            .offset(dragOffset)
+            .animation(.easeInOut(duration: 0.22), value: dock.isDockHidden)
+            .animation(.spring(response: 0.32, dampingFraction: 0.8), value: dock.isCollapsed)
         }
-        // 对齐 LC MultitaskDockSwiftView：拖动用 SwiftUI DragGesture，
-        // 与内部 Button 点击同属一套手势系统，轻点（<5pt）不会触发拖动。
+        // 仍用 simultaneousGesture：`.gesture` 会压制子 Button 点击（项目踩过的坑）。
+        // 抖动的真正根因是「手势与 .offset 同层导致坐标系漂移」，已由上面的双层结构
+        // 解决 —— 外层 frame 固定、手势坐标稳定，拖过图标时 translation 不再跳变。
         .contentShape(Rectangle())
-        // 用 simultaneousGesture 而非 gesture：后者会压制子 Button 的点击。
         .simultaneousGesture(
             DragGesture(minimumDistance: 5)
                 .onChanged { value in
@@ -521,10 +532,8 @@ struct SLMultitaskDockView: View {
                     }
                 }
         )
-        // 渲染层跟手位移：不参与布局、不改坐标系，跟手丝滑不抖。
-        .offset(dragOffset)
-        .animation(.easeInOut(duration: 0.22), value: dock.isDockHidden)
-        .animation(.spring(response: 0.32, dampingFraction: 0.8), value: dock.isCollapsed)
+        // 注意：外层不再挂 .offset —— 它只承载手势，frame 必须固定，
+        // 跟手位移全部交给内层 ZStack，手势坐标系才不会漂。
     }
 
     /// 隐藏到边缘后残留的小条。chevron 指向屏内，暗示「往里拖/点一下唤出」。

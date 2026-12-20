@@ -13,6 +13,8 @@
 @property (nonatomic, strong) UINavigationBar *navigationBar;
 @property (nonatomic, strong) UINavigationItem *navigationItem;
 @property (nonatomic, strong) UIBarButtonItem *maximizeButton;
+/// 「退出全屏」悬浮按钮：全屏时工具栏隐藏，用它提供稳定的恢复入口。
+@property (nonatomic, strong) UIButton *restoreButton;
 @property (nonatomic, strong) UIView *fixedPositionContentView;
 @property (nonatomic, strong) SLResizeHandleView *resizeHandle;
 @property (nonatomic, strong, nullable) NSArray<NSLayoutConstraint *> *activatedVerticalConstraints;
@@ -179,6 +181,30 @@
         initWithTarget:self action:@selector(resizeByPinch:)];
     [nav addGestureRecognizer:pinch];
 
+    // 「退出全屏」悬浮按钮：全屏时工具栏隐藏，提供一个稳定的恢复入口，
+    // 不必依赖 dock 折叠状态。平时隐藏，maximizeWindow 进入全屏时显示。
+    UIButton *restore = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIImage *restoreImage = [[UIImage systemImageNamed:@"arrow.down.right.and.arrow.up.left.circle"]
+        imageWithConfiguration:config];
+    [restore setImage:restoreImage forState:UIControlStateNormal];
+    restore.tintColor = UIColor.systemGreenColor;
+    restore.backgroundColor = [UIColor.secondarySystemBackgroundColor colorWithAlphaComponent:0.8];
+    restore.layer.cornerRadius = 16;
+    restore.clipsToBounds = YES;
+    restore.translatesAutoresizingMaskIntoConstraints = NO;
+    restore.hidden = YES;
+    [restore addTarget:self action:@selector(maximizeWindow) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:restore];
+    self.restoreButton = restore;
+    // 贴安全区：全屏时 view.frame 含状态栏区域，按钮落在状态栏下方，不挡时间/信号。
+    UILayoutGuide *safeGuide = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [restore.topAnchor constraintEqualToAnchor:safeGuide.topAnchor constant:6],
+        [restore.trailingAnchor constraintEqualToAnchor:safeGuide.trailingAnchor constant:-6],
+        [restore.widthAnchor constraintEqualToConstant:34],
+        [restore.heightAnchor constraintEqualToConstant:34],
+    ]];
+
     // 上游 163-171：addChild 后再 insert，并加 leading/trailing 约束。
     [self addChildViewController:self.appSceneVC];
     [self.view insertSubview:self.appSceneVC.view atIndex:0];
@@ -204,9 +230,12 @@
 
 - (void)updateVerticalConstraints {
     [self.view layoutIfNeeded];
-    CGFloat navBarHeight = 44;
-    self.navigationBar.alpha = 1;
-    self.navigationBar.hidden = NO;
+    // 对齐 LC updateVerticalConstraints：全屏时把工具栏收掉（navBarHeight=0），
+    // guest 内容区铺满整个窗口，才有「经典全屏」的观感；非全屏保留 44pt 工具栏。
+    // 全屏时工具栏隐藏，恢复入口由右上角的 restoreButton 提供。
+    CGFloat navBarHeight = self.isMaximized ? 0 : 44;
+    self.navigationBar.alpha = self.isMaximized ? 0 : 1;
+    self.navigationBar.hidden = self.isMaximized;
     [NSLayoutConstraint deactivateConstraints:self.activatedVerticalConstraints];
     self.activatedVerticalConstraints = @[
         [self.appSceneVC.view.topAnchor constraintEqualToAnchor:self.view.topAnchor
@@ -394,6 +423,7 @@
 - (void)maximizeWindow {
     [self.view layoutIfNeeded];
     if (self.isMaximized) {
+        // 退出全屏：originalFrame 是按 usableMaxFrame 归一化存的，必须用同一个基准还原。
         CGRect maxFrame = [self usableMaxFrame];
         CGRect newFrame = CGRectMake(self.originalFrame.origin.x * maxFrame.size.width,
                                      self.originalFrame.origin.y * maxFrame.size.height,
@@ -401,28 +431,41 @@
                                      self.originalFrame.size.height);
         [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseInOut
                          animations:^{
+            self.isMaximized = NO;
             self.view.frame = newFrame;
             self.view.layer.borderWidth = 1;
             self.resizeHandle.alpha = 1;
+            self.restoreButton.hidden = YES;
+            [self updateVerticalConstraints];  // 工具栏回来
             [self.view layoutIfNeeded];
             // 动画一开始就按最终尺寸重排 guest，避免 0.3s 动画期间露出旧尺寸的白边
             [self.appSceneVC updateFrameImmediately];
         } completion:^(BOOL finished) {
-            self.isMaximized = NO;
             self.maximizeButton.image =
                 [UIImage systemImageNamed:@"arrow.up.left.and.arrow.down.right.circle"];
         }];
     } else {
         [self updateOriginalFrame];
+        UIWindow *window = self.view.window
+            ?: UIApplication.sharedApplication.keyWindow
+            ?: UIApplication.sharedApplication.windows.firstObject;
+        CGRect fullFrame = window ? window.frame : UIScreen.mainScreen.bounds;
         [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseInOut
                          animations:^{
             self.isMaximized = YES;
             self.view.layer.borderWidth = 0;
             self.resizeHandle.alpha = 0;
-            CGRect maxFrame = [self usableMaxFrame];
-            self.view.frame = maxFrame;
+            self.view.frame = fullFrame;          // 整个屏幕，经典全屏
+            [self updateVerticalConstraints];      // 收起工具栏，guest 铺满
+            self.restoreButton.hidden = NO;        // 显示退出全屏入口
             [self.view layoutIfNeeded];
             [self.appSceneVC updateFrameImmediately];
+            // 立即把宿主安全区作为 peripheryInsets 交给 guest，不等下一次 settings diff：
+            // guest 据此从状态栏下方排版、给 Home 条留位，避免全屏瞬间内容顶到状态栏。
+            __weak typeof(self) weakSelf = self;
+            [self.appSceneVC updateSettingsWithBlock:^(SLSLApplicationSceneSettings *settings) {
+                [weakSelf updateMaximizedSafeAreaWithSettings:settings];
+            }];
         } completion:^(BOOL finished) {
             self.maximizeButton.image =
                 [UIImage systemImageNamed:@"arrow.down.right.and.arrow.up.left.circle"];
@@ -561,18 +604,27 @@
 }
 
 - (void)updateMaximizedSafeAreaWithSettings:(SLSLApplicationSceneSettings *)settings {
-    // 我们的最大化窗口本身已经落在宿主安全区内（usableMaxFrame 已按
-    // window.safeAreaInsets 内缩）。如果这里再把 bottom 的 34pt 作为
-    // peripheryInsets 传给 guest，guest 会在窗口内二次内缩，底部永久留一条白边；
-    // 前后台切换时 insets 变化还会让这条白边跳动。和 windowed 模式一样清零。
-    settings.peripheryInsets = UIEdgeInsetsZero;
-    settings.safeAreaInsetsPortrait = UIEdgeInsetsZero;
+    // 对齐 LC updateMaximizedSafeAreaWithSettings 的 navigationBar.hidden 分支：
+    // 全屏时工具栏已隐藏（见 updateVerticalConstraints），窗口 frame 用整个
+    // window.frame（含状态栏区域）。此时把宿主安全区作为 peripheryInsets 交给 guest，
+    // guest 自己从状态栏下方排版、底部留出 Home 条，才是「经典全屏」观感：
+    // 状态栏区域由 guest 内容延伸覆盖，而不是被宿主窗口切掉一条。
+    UIWindow *window = self.view.window
+        ?: UIApplication.sharedApplication.keyWindow
+        ?: UIApplication.sharedApplication.windows.firstObject;
+    UIEdgeInsets safe = window ? window.safeAreaInsets : UIEdgeInsetsZero;
+    settings.peripheryInsets = safe;
+    settings.safeAreaInsetsPortrait = safe;
 }
 
 - (void)updateMaximizedFrameWithSettings:(SLSLApplicationSceneSettings *)settings {
-    CGRect maxFrame = [self usableMaxFrame];
-    if (!CGRectEqualToRect(self.view.frame, maxFrame)) {
-        self.view.frame = maxFrame;
+    // 全屏 = 整个 window.frame，不再内缩安全区（那是「半屏」的根因）。
+    UIWindow *window = self.view.window
+        ?: UIApplication.sharedApplication.keyWindow
+        ?: UIApplication.sharedApplication.windows.firstObject;
+    CGRect fullFrame = window ? window.frame : UIScreen.mainScreen.bounds;
+    if (!CGRectEqualToRect(self.view.frame, fullFrame)) {
+        self.view.frame = fullFrame;
     }
     [self updateMaximizedSafeAreaWithSettings:settings];
 }
