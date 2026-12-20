@@ -683,6 +683,11 @@ typedef void (^SLLiveProcessCancelBlock)(NSUUID *identifier, NSError *error);
         void (^cb)(BOOL) = weakSelf.onMinimized;
         if (cb) cb(minimized);
     };
+    // 全屏状态回传：dock 图标据此显示/隐藏「退出全屏」恢复角标。
+    window.onMaximized = ^(BOOL maximized) {
+        void (^cb)(BOOL) = weakSelf.onMaximized;
+        if (cb) cb(maximized);
+    };
 
     self.windowController = window;
     self->_pid = pid;
@@ -840,6 +845,14 @@ typedef void (^SLLiveProcessCancelBlock)(NSUUID *identifier, NSError *error);
 
 - (void)setMinimized:(BOOL)minimized {
     [self.windowController setMinimized:minimized];
+}
+
+- (void)toggleMaximize {
+    [self.windowController maximizeWindow];
+}
+
+- (BOOL)isMaximized {
+    return self.windowController.isMaximized;
 }
 
 /// 窗口已经自己从层级里移除（AppSceneVC 清理完成）后，launcher 只做引用与回调收尾。

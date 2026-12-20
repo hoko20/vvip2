@@ -41,6 +41,9 @@ NS_ASSUME_NONNULL_BEGIN
 /// 临时收起这个 guest 窗口，进程继续运行；再点快捷栏图标即可恢复
 - (void)setMinimized:(BOOL)minimized;
 
+/// 切换全屏 / 恢复（快捷栏图标点击时调用，替代原来的右上角悬浮恢复按钮）
+- (void)toggleMaximize;
+
 @property (nonatomic, readonly) pid_t pid;
 /// 窗口创建后直接最大化（主按钮启动时用；从菜单手动多开则保持小窗）
 @property (nonatomic) BOOL launchMaximized;
@@ -50,6 +53,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) void (^onTerminated)(void);
 /// 窗口被最小化 / 恢复（点窗口的「-」按钮）后回调，主线程，用于同步快捷栏图标状态
 @property (nonatomic, copy, nullable) void (^onMinimized)(BOOL minimized);
+/// 窗口进入 / 退出全屏后回调，主线程，用于同步快捷栏图标的恢复角标
+@property (nonatomic, copy, nullable) void (^onMaximized)(BOOL maximized);
+/// 当前是否处于全屏（bind 时补同步用：launchMaximized 的首次回调早于 Swift 绑定）
+@property (nonatomic, readonly) BOOL isMaximized;
 
 @end
 

@@ -29,6 +29,8 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) void (^onExit)(void);
 /// 最小化状态变化，快捷栏用。
 @property (nonatomic, copy, nullable) void (^onMinimized)(BOOL minimized);
+/// 全屏状态变化，快捷栏用（图标上显示/隐藏退出全屏的恢复角标）。
+@property (nonatomic, copy, nullable) void (^onMaximized)(BOOL maximized);
 
 - (void)closeWindow;
 - (void)minimizeWindow;

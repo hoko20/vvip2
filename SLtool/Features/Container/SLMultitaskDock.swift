@@ -58,6 +58,8 @@ final class SLMultitaskDock: NSObject, ObservableObject {
         let icon: Data?
         var launcher: LiveProcessLauncher?
         var minimized = false
+        /// 窗口处于经典全屏：图标上显示「退出全屏」恢复角标，点图标即恢复小窗。
+        var maximized = false
         var pending = false
     }
 
@@ -150,13 +152,19 @@ final class SLMultitaskDock: NSObject, ObservableObject {
 
     /// 启动成功后把占位条目绑定到真实进程。
     func bind(id: String, launcher: LiveProcessLauncher) {
+        let idx: Int
         if let index = apps.firstIndex(where: { $0.id == id }) {
             apps[index].launcher = launcher
             apps[index].pending = false
+            idx = index
         } else {
             // 兜底：占位若已被移除，直接补一条真实条目
             apps.append(Entry(id: id, name: id, icon: nil, launcher: launcher, pending: false))
+            idx = apps.count - 1
         }
+        // launchMaximized 的 maximizeWindow 在 installCallbacks 之前就触发了，
+        // onMaximized(YES) 回调此时还没人接 → 这里主动读一次当前状态补同步。
+        apps[idx].maximized = launcher.isMaximized
         installCallbacks(id: id, launcher: launcher)
         ensureDockView()
         layout()
@@ -174,6 +182,13 @@ final class SLMultitaskDock: NSObject, ObservableObject {
                 self.apps[index].minimized = minimized
             }
         }
+        // 窗口进入 / 退出全屏时同步图标的恢复角标。
+        launcher.onMaximized = { [weak self] maximized in
+            Task { @MainActor in
+                guard let self, let index = self.apps.firstIndex(where: { $0.id == id }) else { return }
+                self.apps[index].maximized = maximized
+            }
+        }
     }
 
     func remove(id: String) {
@@ -181,12 +196,18 @@ final class SLMultitaskDock: NSObject, ObservableObject {
         layout()
     }
 
-    /// 点图标：恢复并提到前面。已经在前面时再点一次会收起，和 LiveContainer 的 dock 一致。
+    /// 点图标：全屏时先退出全屏，最小化时先恢复，再提到前面。
+    /// 退出全屏的入口从窗口右上角悬浮按钮移到了这里——全屏时工具栏隐藏，
+    /// 点 dock 上那个带恢复角标的图标即可回到小窗。
     func activate(id: String) {
         guard let index = apps.firstIndex(where: { $0.id == id }),
               let launcher = apps[index].launcher else { return }  // 启动中占位不可切
-        slDockTrace("dock activate id=\(id) minimized=\(apps[index].minimized) pid=\(launcher.pid)")
-        if apps[index].minimized {
+        slDockTrace("dock activate id=\(id) minimized=\(apps[index].minimized) maximized=\(apps[index].maximized) pid=\(launcher.pid)")
+        if apps[index].maximized {
+            // 退出全屏：先本地清角标做即时反馈，onMaximized(NO) 回调随后会再同步一次。
+            apps[index].maximized = false
+            launcher.toggleMaximize()
+        } else if apps[index].minimized {
             apps[index].minimized = false
             launcher.setMinimized(false)
         }
@@ -294,8 +315,11 @@ final class SLMultitaskDock: NSObject, ObservableObject {
             return CGRect(x: x, y: min(maxY, max(minY, midY - size.height / 2)),
                           width: size.width, height: size.height)
         }
-        let iconCount = isCollapsed ? 0 : apps.count
-        let buttons = isCollapsed ? 2 : 3
+        // 收缩态保留所有 app 图标（能看到有哪些窗口），只收起功能按钮；
+        // 展开态 = minimizeAll + 全部图标 + 隐藏 + 折叠箭头。
+        // 旧实现收缩时 iconCount=0，图标全没了，看起来像 dock 坏了——不直观。
+        let iconCount = apps.count
+        let buttons = isCollapsed ? 1 : 3
         let height = Metrics.verticalPadding + CGFloat(buttons) * Metrics.button
             + CGFloat(max(0, buttons + iconCount - 1)) * Metrics.spacing
             + CGFloat(iconCount) * Metrics.icon
@@ -586,6 +610,13 @@ struct SLMultitaskDockView: View {
                                 .progressViewStyle(.circular)
                                 .scaleEffect(0.7)
                                 .tint(.white)
+                        } else if app.maximized {
+                            // 全屏态：绿色恢复角标，提示点图标即可退出全屏回到小窗。
+                            Image(systemName: "arrow.down.right.and.arrow.up.left.circle.fill")
+                                .font(.system(size: 15))
+                                .foregroundStyle(.green)
+                                .background(Circle().fill(Color.black.opacity(0.6)))
+                                .offset(x: 3, y: 3)
                         } else if app.minimized {
                             Image(systemName: "minus.circle.fill")
                                 .font(.system(size: 12))
@@ -630,17 +661,20 @@ struct SLMultitaskDockView: View {
             }
 
             // 隐藏到边缘：对齐 LC 的 hideDockToSide，与折叠（收成一条）是两种不同状态。
-            Button {
-                dock.hideDock()
-            } label: {
-                Image(systemName: dock.isOnRight ? "arrow.right.to.line" : "arrow.left.to.line")
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 34, height: 26)
-                    .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
+            // 收缩态收起功能按钮，只留图标和展开箭头，展开后这些功能再回来。
+            if !dock.isCollapsed {
+                Button {
+                    dock.hideDock()
+                } label: {
+                    Image(systemName: dock.isOnRight ? "arrow.right.to.line" : "arrow.left.to.line")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 26)
+                        .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("隐藏到边缘")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("隐藏到边缘")
 
             Button {
                 dock.toggleCollapse()
@@ -652,6 +686,7 @@ struct SLMultitaskDockView: View {
                     .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(dock.isCollapsed ? "展开快捷栏" : "收缩快捷栏")
         }
             .padding(.vertical, 9)
             .frame(width: 76)

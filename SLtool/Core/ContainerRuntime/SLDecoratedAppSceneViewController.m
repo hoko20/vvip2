@@ -13,8 +13,6 @@
 @property (nonatomic, strong) UINavigationBar *navigationBar;
 @property (nonatomic, strong) UINavigationItem *navigationItem;
 @property (nonatomic, strong) UIBarButtonItem *maximizeButton;
-/// 「退出全屏」悬浮按钮：全屏时工具栏隐藏，用它提供稳定的恢复入口。
-@property (nonatomic, strong) UIButton *restoreButton;
 @property (nonatomic, strong) UIView *fixedPositionContentView;
 @property (nonatomic, strong) SLResizeHandleView *resizeHandle;
 @property (nonatomic, strong, nullable) NSArray<NSLayoutConstraint *> *activatedVerticalConstraints;
@@ -181,29 +179,9 @@
         initWithTarget:self action:@selector(resizeByPinch:)];
     [nav addGestureRecognizer:pinch];
 
-    // 「退出全屏」悬浮按钮：全屏时工具栏隐藏，提供一个稳定的恢复入口，
-    // 不必依赖 dock 折叠状态。平时隐藏，maximizeWindow 进入全屏时显示。
-    UIButton *restore = [UIButton buttonWithType:UIButtonTypeSystem];
-    UIImage *restoreImage = [[UIImage systemImageNamed:@"arrow.down.right.and.arrow.up.left.circle"]
-        imageWithConfiguration:config];
-    [restore setImage:restoreImage forState:UIControlStateNormal];
-    restore.tintColor = UIColor.systemGreenColor;
-    restore.backgroundColor = [UIColor.secondarySystemBackgroundColor colorWithAlphaComponent:0.8];
-    restore.layer.cornerRadius = 16;
-    restore.clipsToBounds = YES;
-    restore.translatesAutoresizingMaskIntoConstraints = NO;
-    restore.hidden = YES;
-    [restore addTarget:self action:@selector(maximizeWindow) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:restore];
-    self.restoreButton = restore;
-    // 贴安全区：全屏时 view.frame 含状态栏区域，按钮落在状态栏下方，不挡时间/信号。
-    UILayoutGuide *safeGuide = self.view.safeAreaLayoutGuide;
-    [NSLayoutConstraint activateConstraints:@[
-        [restore.topAnchor constraintEqualToAnchor:safeGuide.topAnchor constant:6],
-        [restore.trailingAnchor constraintEqualToAnchor:safeGuide.trailingAnchor constant:-6],
-        [restore.widthAnchor constraintEqualToConstant:34],
-        [restore.heightAnchor constraintEqualToConstant:34],
-    ]];
+    // 退出全屏的入口已移到多任务快捷栏的图标上（点全屏中的那个图标即可恢复），
+    // 不再在这里放悬浮按钮：全屏时工具栏隐藏，悬浮按钮会挡 guest 内容。
+    // 全屏状态通过 onMaximized 回调同步给 dock 显示恢复角标。
 
     // 上游 163-171：addChild 后再 insert，并加 leading/trailing 约束。
     [self addChildViewController:self.appSceneVC];
@@ -232,7 +210,7 @@
     [self.view layoutIfNeeded];
     // 对齐 LC updateVerticalConstraints：全屏时把工具栏收掉（navBarHeight=0），
     // guest 内容区铺满整个窗口，才有「经典全屏」的观感；非全屏保留 44pt 工具栏。
-    // 全屏时工具栏隐藏，恢复入口由右上角的 restoreButton 提供。
+    // 全屏时工具栏隐藏，恢复入口在多任务快捷栏的图标上。
     CGFloat navBarHeight = self.isMaximized ? 0 : 44;
     self.navigationBar.alpha = self.isMaximized ? 0 : 1;
     self.navigationBar.hidden = self.isMaximized;
@@ -435,7 +413,6 @@
             self.view.frame = newFrame;
             self.view.layer.borderWidth = 1;
             self.resizeHandle.alpha = 1;
-            self.restoreButton.hidden = YES;
             [self updateVerticalConstraints];  // 工具栏回来
             [self.view layoutIfNeeded];
             // 动画一开始就按最终尺寸重排 guest，避免 0.3s 动画期间露出旧尺寸的白边
@@ -443,6 +420,7 @@
         } completion:^(BOOL finished) {
             self.maximizeButton.image =
                 [UIImage systemImageNamed:@"arrow.up.left.and.arrow.down.right.circle"];
+            if (self.onMaximized) self.onMaximized(NO);
         }];
     } else {
         [self updateOriginalFrame];
@@ -457,7 +435,6 @@
             self.resizeHandle.alpha = 0;
             self.view.frame = fullFrame;          // 整个屏幕，经典全屏
             [self updateVerticalConstraints];      // 收起工具栏，guest 铺满
-            self.restoreButton.hidden = NO;        // 显示退出全屏入口
             [self.view layoutIfNeeded];
             [self.appSceneVC updateFrameImmediately];
             // 立即把宿主安全区作为 peripheryInsets 交给 guest，不等下一次 settings diff：
@@ -469,6 +446,7 @@
         } completion:^(BOOL finished) {
             self.maximizeButton.image =
                 [UIImage systemImageNamed:@"arrow.down.right.and.arrow.up.left.circle"];
+            if (self.onMaximized) self.onMaximized(YES);
         }];
     }
 }
