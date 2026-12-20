@@ -129,16 +129,19 @@ final class SLMultitaskDock: NSObject, ObservableObject {
     /// 让顶部箭头保持同一屏幕位置，不会跟着中心点上下跳。
     func toggleCollapse() {
         let oldFrame = container?.frame
-        isCollapsed.toggle()
+        // SwiftUI 内容（图标/功能按钮）用 spring 过渡；UIKit 容器 frame 在下面
+        // 用同样时长的 spring 动画伸缩，两边协调一致。
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.8)) {
+            isCollapsed.toggle()
+        }
         if let oldFrame, let window {
             let newHeight = frame(isHidden: false, midY: oldFrame.midY,
                                   in: window.bounds, safe: window.safeAreaInsets).height
+            // 目标 y 与旧 y 相同，UIView 动画插值时顶部不会漂移。
             dockOriginY = oldFrame.origin.y + newHeight / 2
         }
         haptic()
-        // 同步落位：上面已按旧 top 反推新 midY，直接 layout 才能让顶部箭头
-        // 在切换瞬间完全不动；SwiftUI 侧仍对 isCollapsed 做内容动画。
-        layout()
+        animateLayout()
     }
 
     /// 这里只是「当前主窗口」的弱引用，不再创建独立窗口。
@@ -325,11 +328,11 @@ final class SLMultitaskDock: NSObject, ObservableObject {
             return CGRect(x: x, y: min(maxY, max(minY, midY - size.height / 2)),
                           width: size.width, height: size.height)
         }
-        // 收缩态保留所有 app 图标（能看到有哪些窗口），只收起功能按钮；
+        // 收缩态只留顶部折叠箭头，app 图标和功能按钮全部收起；
         // 展开态 = 顶部折叠箭头 + minimizeAll + 全部图标 + 隐藏按钮。
-        // 箭头固定在顶部，按钮数仍按 1 / 3 计算，保证两种状态高度差正确。
-        // 旧实现收缩时 iconCount=0，图标全没了，看起来像 dock 坏了——不直观。
-        let iconCount = apps.count
+        // 箭头固定在顶部，按钮数按 1 / 3、图标数按 0 / apps.count 计算，
+        // 保证切换时顶部不动、高度平滑伸缩。
+        let iconCount = isCollapsed ? 0 : apps.count
         let buttons = isCollapsed ? 1 : 3
         let height = Metrics.verticalPadding + CGFloat(buttons) * Metrics.button
             + CGFloat(max(0, buttons + iconCount - 1)) * Metrics.spacing
@@ -507,6 +510,11 @@ struct SLMultitaskDockView: View {
     /// onEnded 才把 frame 一次性落到目标位。
     @State private var dragOffset = CGSize.zero
 
+    /// 拖动过程中临时屏蔽子 Button 点击：simultaneousGesture 与 Button 并存时，
+    /// 手指从图标上划过会在松手时触发该 Button 的 tap，表现为「拖着拖着就展开了」。
+    /// DragGesture 超过 minimumDistance 才进 onChanged，因此这里只在真拖动时置位。
+    @State private var suppressTap = false
+
     var body: some View {
         // 双层结构对齐 LC MultitaskDockSwiftView：
         // 外层（本 ZStack）frame 固定，只挂 DragGesture —— 手势坐标系稳定；
@@ -534,6 +542,8 @@ struct SLMultitaskDockView: View {
             DragGesture(minimumDistance: 5)
                 .onChanged { value in
                     dock.beginDrag()
+                    // 真拖动已经开始：本次手势结束时不要再把图标点击当成 tap。
+                    suppressTap = true
                     // 只写 offset，绝不在这里改 container.frame（否则抖动）。
                     dragOffset = dock.dragTranslation(value.translation)
                 }
@@ -545,6 +555,12 @@ struct SLMultitaskDockView: View {
                     // 先捕获代次：resolveDrag 会把 isDragging 置回 false，
                     // 期间若用户再次拖动，代次变化让旧 commit 自动失效。
                     let seq = dock.currentDragSeq()
+                    // 延迟释放屏蔽：simultaneousGesture 的 tap 在 touchUp 之后才到，
+                    // 太早放开仍会误触；若期间已开始新拖动则保留屏蔽。
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) {
+                        guard seq == dock.currentDragSeq() else { return }
+                        suppressTap = false
+                    }
                     let decision = dock.resolveDrag(translation: value.translation,
                                                     predicted: predicted)
                     if decision.commitImmediately {
@@ -574,6 +590,7 @@ struct SLMultitaskDockView: View {
     /// 隐藏到边缘后残留的小条。chevron 指向屏内，暗示「往里拖/点一下唤出」。
     private var peekBody: some View {
         Button {
+            guard !suppressTap else { return }
             dock.revealDock()
         } label: {
             ZStack {
@@ -599,6 +616,7 @@ struct SLMultitaskDockView: View {
             // 折叠/展开箭头固定在最上面：点击同一个按钮切换，
             // 收起时显示 ↑，展开时变成 ↓，但位置始终不变。
             Button {
+                guard !suppressTap else { return }
                 dock.toggleCollapse()
             } label: {
                 Image(systemName: dock.isCollapsed ? "chevron.up" : "chevron.down")
@@ -610,95 +628,100 @@ struct SLMultitaskDockView: View {
             .buttonStyle(.plain)
             .accessibilityLabel(dock.isCollapsed ? "展开快捷栏" : "收缩快捷栏")
 
+            // 展开内容整体进出：箭头留在顶部不动，下面的列表平滑展开/收起。
+            // 收缩态不渲染任何 app 图标，只留顶部那一个箭头按钮。
             if !dock.isCollapsed {
-                Button {
-                    dock.minimizeAll()
-                } label: {
-                    Image(systemName: "rectangle.stack.badge.minus")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 34, height: 30)
-                        .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
-                }
-                .buttonStyle(.plain)
-            }
+                VStack(spacing: 6) {
+                    Button {
+                        guard !suppressTap else { return }
+                        dock.minimizeAll()
+                    } label: {
+                        Image(systemName: "rectangle.stack.badge.minus")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 30)
+                            .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
 
-            ForEach(dock.apps) { app in
-                Button {
-                    dock.activate(id: app.id)
-                } label: {
-                    ZStack(alignment: .bottomTrailing) {
-                        SLAppIcon(data: app.icon, size: 46)
-                            .opacity(app.pending ? 0.5 : 1)
-                        if app.pending {
-                            ProgressView()
-                                .progressViewStyle(.circular)
-                                .scaleEffect(0.7)
-                                .tint(.white)
-                        } else if app.maximized {
-                            // 全屏态：绿色恢复角标，提示点图标即可退出全屏回到小窗。
-                            Image(systemName: "arrow.down.right.and.arrow.up.left.circle.fill")
-                                .font(.system(size: 15))
-                                .foregroundStyle(.green)
-                                .background(Circle().fill(Color.black.opacity(0.6)))
-                                .offset(x: 3, y: 3)
-                        } else if app.minimized {
-                            Image(systemName: "minus.circle.fill")
-                                .font(.system(size: 12))
-                                .foregroundStyle(.white)
-                                .background(Circle().fill(Color.black.opacity(0.6)))
-                                .offset(x: 4, y: 4)
-                        }
-                    }
-                    .frame(width: 46, height: 46)
-                }
-                .buttonStyle(.plain)
-                .contextMenu {
-                    // 长按图标即可看到进程身份：PID 是排查多窗口/闪退的关键信息。
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(app.name)
-                            .font(.system(size: 12, weight: .semibold))
-                        if let pid = app.launcher?.pid, pid > 0 {
-                            Text("PID \(pid)")
-                                .font(.system(size: 11, design: .monospaced))
-                        } else {
-                            Text("PID — 启动中")
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                        }
-                        Text(app.id)
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                    }
-                    if !app.pending {
+                    ForEach(dock.apps) { app in
                         Button {
+                            guard !suppressTap else { return }
                             dock.activate(id: app.id)
                         } label: {
-                            Label("切到前台", systemImage: "arrow.up.forward.app")
+                            ZStack(alignment: .bottomTrailing) {
+                                SLAppIcon(data: app.icon, size: 46)
+                                    .opacity(app.pending ? 0.5 : 1)
+                                if app.pending {
+                                    ProgressView()
+                                        .progressViewStyle(.circular)
+                                        .scaleEffect(0.7)
+                                        .tint(.white)
+                                } else if app.maximized {
+                                    // 全屏态：绿色恢复角标，点图标即可退出全屏回到小窗。
+                                    Image(systemName: "arrow.down.right.and.arrow.up.left.circle.fill")
+                                        .font(.system(size: 15))
+                                        .foregroundStyle(.green)
+                                        .background(Circle().fill(Color.black.opacity(0.6)))
+                                        .offset(x: 3, y: 3)
+                                } else if app.minimized {
+                                    Image(systemName: "minus.circle.fill")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.white)
+                                        .background(Circle().fill(Color.black.opacity(0.6)))
+                                        .offset(x: 4, y: 4)
+                                }
+                            }
+                            .frame(width: 46, height: 46)
                         }
-                        Button(role: .destructive) {
-                            dock.close(id: app.id)
-                        } label: {
-                            Label("关闭窗口", systemImage: "xmark.circle")
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            // 长按图标即可看到进程身份：PID 是排查多窗口/闪退的关键信息。
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(app.name)
+                                    .font(.system(size: 12, weight: .semibold))
+                                if let pid = app.launcher?.pid, pid > 0 {
+                                    Text("PID \(pid)")
+                                        .font(.system(size: 11, design: .monospaced))
+                                } else {
+                                    Text("PID — 启动中")
+                                        .font(.system(size: 11, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Text(app.id)
+                                    .font(.system(size: 10, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            if !app.pending {
+                                Button {
+                                    dock.activate(id: app.id)
+                                } label: {
+                                    Label("切到前台", systemImage: "arrow.up.forward.app")
+                                }
+                                Button(role: .destructive) {
+                                    dock.close(id: app.id)
+                                } label: {
+                                    Label("关闭窗口", systemImage: "xmark.circle")
+                                }
+                            }
                         }
                     }
-                }
-            }
 
-            // 隐藏到边缘：对齐 LC 的 hideDockToSide，与折叠（收成一条）是两种不同状态。
-            // 收缩态收起功能按钮，只留图标和顶部展开箭头，展开后这些功能再回来。
-            if !dock.isCollapsed {
-                Button {
-                    dock.hideDock()
-                } label: {
-                    Image(systemName: dock.isOnRight ? "arrow.right.to.line" : "arrow.left.to.line")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .frame(width: 34, height: 26)
-                        .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
+                    // 隐藏到边缘：对齐 LC 的 hideDockToSide，与折叠是两种不同状态。
+                    Button {
+                        guard !suppressTap else { return }
+                        dock.hideDock()
+                    } label: {
+                        Image(systemName: dock.isOnRight ? "arrow.right.to.line" : "arrow.left.to.line")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 26)
+                            .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("隐藏到边缘")
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("隐藏到边缘")
+                .transition(.opacity.combined(with: .move(edge: .top)).combined(with: .scale(scale: 0.92)))
             }
         }
             .padding(.vertical, 9)
@@ -708,14 +731,15 @@ struct SLMultitaskDockView: View {
             .contentShape(Rectangle())
         // 深色实底：ultraThinMaterial 在白底页面上几乎透明，
         // 白色图标/按钮会“消失”，看起来就像快捷栏没显示。
+        // 0.62 比原来的 0.72 稍淡，白底上仍有足够对比度。
         .background(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Color.black.opacity(0.72))
-                .shadow(color: .black.opacity(0.35), radius: 12, x: 0, y: 4)
+                .fill(Color.black.opacity(0.62))
+                .shadow(color: .black.opacity(0.30), radius: 12, x: 0, y: 4)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(Color.white.opacity(0.22), lineWidth: 0.8)
+                .stroke(Color.white.opacity(0.18), lineWidth: 0.8)
         )
         // 折叠状态变化由 toggleCollapse() 内部统一 layout，避免重复触发。
     }
