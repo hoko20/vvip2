@@ -1093,7 +1093,9 @@ final class ContainerManager: ObservableObject {
 
             // 5.4 单开启动会重启宿主，多开窗口必然一起消失；先把它们结束掉，
             //     每个 appex 约占 200MB，遗留进程会让 guest boot 阶段被 jetsam 无信号终止。
-            MultiTaskRegistry.shared.terminateAll()
+            //     必须等内核真正回收 pid 再重启：只发 SIGKILL 立刻自杀，偶发会让
+            //     guest 撞上 appex 退出收尾的内存峰值，第一次打开黑屏、划掉后台重开却正常。
+            await MultiTaskRegistry.shared.terminateAllAndWait()
 
             // 5.5 落一份「启动快照」。guest 被内核无信号掐死时，用户态什么都留不下，
             //     只能靠宿主在启动前写下的这些事实还原现场（宿主/guest 各自身份、签名结构）。

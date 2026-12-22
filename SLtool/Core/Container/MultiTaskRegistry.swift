@@ -98,6 +98,27 @@ final class MultiTaskRegistry {
         save()
     }
 
+    /// 单开启动前的清理：发完 SIGKILL 后等内核真正回收这些 appex 再返回。
+    ///
+    /// 旧 `terminateAll()` 只发信号、立刻清空登记表就返回；紧接着宿主会自杀重启进 guest，
+    /// 几个 200MB 的 appex 可能还在退出收尾，boot 阶段内存峰值叠加时会被 jetsam
+    /// 无信号掐死 —— 表现就是「偶尔第一次打开黑屏、划掉后台再开就正常」。
+    /// 最多等 0.6 秒，正常情况下几十毫秒内就全部退出，不会拖慢启动。
+    func terminateAllAndWait(timeout: TimeInterval = 0.6) async {
+        prune()
+        let pids = entries.map(\.pid)
+        guard !pids.isEmpty else { return }
+        terminateAll()
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            let alive = pids.contains { pid in
+                kill(pid, 0) == 0 || errno == EPERM
+            }
+            if !alive { break }
+            guard (try? await Task.sleep(nanoseconds: 50_000_000)) != nil else { break }
+        }
+    }
+
     // MARK: - 内部
 
     /// 清掉已经退出的进程。`kill(pid, 0)` 只做存在性探测，不发送信号。
