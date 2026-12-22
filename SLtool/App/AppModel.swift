@@ -95,6 +95,14 @@ final class AppModel: ObservableObject {
     private static let operationSessionTTL: TimeInterval = 120
     private var cachedOperationAccount: (state: AccountState, at: Date)?
 
+    /// 各安装/刷新入口统一的账号准备文案。
+    /// 不承诺"几秒"：Anisette 远程要遍历节点（单节点 15s 超时 × 2 次 × 最多 3 台），
+    /// 本地模式硬上限 30s，写"几秒"会让用户误以为卡死。
+    private static let accountPrepSubtitle = "正在准备账号授权（获取 Apple 设备验证，可能需十几秒）…"
+    /// 1100 自动续期后重试 body 期间，给流水线步骤文案加的后缀。
+    /// 让用户明确知道"续期成功、正在重试"，而不是步骤莫名其妙从头又跑一遍。
+    private var retryNote = ""
+
     /// 原始 Bundle ID 被占用，询问用户是否改用团队 ID 标识重新安装
     struct BundleIDConflict: Identifiable {
         let id = UUID()
@@ -175,7 +183,7 @@ final class AppModel: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] step in
                 guard let self, var task = self.activeTask, let step else { return }
-                task.subtitle = step.title
+                task.subtitle = step.title + self.retryNote
                 self.activeTask = task
             }
             .store(in: &cancellables)
@@ -186,7 +194,7 @@ final class AppModel: ObservableObject {
             .receive(on: RunLoop.main)
             .sink { [weak self] text in
                 guard let self, var task = self.activeTask, !text.isEmpty else { return }
-                task.subtitle = text
+                task.subtitle = text + self.retryNote
                 self.activeTask = task
             }
             .store(in: &cancellables)
@@ -1173,12 +1181,13 @@ final class AppModel: ObservableObject {
 
         // 先把任务卡亮出来，再去做网络续期，避免"选完文件几秒没动静"。
         // 副标题写明在等 Apple 设备验证：operationAccount 里的 freshen 是一次
-        // 真实网络请求（本地模式最多 30 秒），期间没有进度回调，写"准备中…"
-        // 用户会以为卡死。anisette 有 5 分钟缓存、会话有 120 秒缓存，正常情况
-        // 不会重复请求；只有令牌过期或 1100 才会多一次往返，属必要等待。
+        // 真实网络请求（远程最多 3 台节点 × 15s 超时；本地模式硬上限 30 秒），
+        // 期间没有进度回调，写"准备中…"或"几秒"都会让用户误以为卡死。
+        // anisette 有 5 分钟缓存、会话有 120 秒缓存，正常情况不会重复请求；
+        // 只有令牌过期或 1100 才会多一次往返，属必要等待。
         activeTask = InstallTask(kind: .install(url),
                                  title: url.deletingPathExtension().lastPathComponent,
-                                 subtitle: "正在获取 Apple 设备验证（可能需要几秒）…")
+                                 subtitle: Self.accountPrepSubtitle)
 
         var runSettings = settings
         if let stripExtensionsOverride {
@@ -1243,13 +1252,13 @@ final class AppModel: ObservableObject {
         }
 
         if bulkTotal == 0 {
-            activeTask = InstallTask(kind: .refresh(app), title: app.name, subtitle: "检查登录会话…")
+            activeTask = InstallTask(kind: .refresh(app), title: app.name, subtitle: Self.accountPrepSubtitle)
         } else if var task = activeTask {
             task.kind = .refresh(app)
             task.title = app.name
             // 批量刷新时第一个应用还要负责准备账号（Anisette 网络请求），
             // 这里直接写明，避免任务卡停在"准备中…"几秒不动。
-            task.subtitle = bulkDone == 0 ? "正在准备账号授权…" : "准备中…"
+            task.subtitle = bulkDone == 0 ? Self.accountPrepSubtitle : "准备中…"
             task.progress = 0
             activeTask = task
         }
@@ -1301,7 +1310,7 @@ final class AppModel: ObservableObject {
         if let first = targets.first {
             activeTask = InstallTask(kind: .refresh(first),
                                      title: first.name,
-                                     subtitle: "正在准备账号授权…")
+                                     subtitle: Self.accountPrepSubtitle)
         }
         // 之前这里会先 await 一次 Anisette 网络请求再进循环，任务卡虽然已经建好，
         // 但进度要等它返回才动，用户看到的是"点完几秒没反应"。
@@ -1665,7 +1674,7 @@ final class AppModel: ObservableObject {
 
         // 先把任务卡亮出来再做网络续期。填了下载地址时 verify + 下载 + 校验
         // 可能耗时十几秒，旧代码在 renew 之后才建卡，界面上完全没动静。
-        activeTask = InstallTask(kind: .selfRefresh, title: "SLtool（自身）", subtitle: "检查设备与登录状态…")
+        activeTask = InstallTask(kind: .selfRefresh, title: "SLtool（自身）", subtitle: "正在检查设备与登录状态…")
         let current = installed.first(where: { $0.isCurrentApp })
 
         do {
@@ -1678,8 +1687,10 @@ final class AppModel: ObservableObject {
             // operationAccount 的 120 秒缓存，后面的 installSelf 直接命中，
             // 用户不再经历「下载完 → 又干等授权」的串行叠加。
             // 用 Task 而非 async let：这里都在 MainActor 上，避免引入新的并发结构。
+            // announceProgress: false —— 预热和下载并行，不能抢任务卡副标题，
+            // 否则「正在下载最新 SLtool…」会被账号文案覆盖、来回跳。
             let authWarmup = Task { @MainActor [weak self] in
-                _ = try? await self?.operationAccount()
+                _ = try? await self?.operationAccount(announceProgress: false)
             }
 
             // 先确认隧道/凭据，避免下载十几秒后才发现 LocalDevVPN 没开。
@@ -1799,7 +1810,12 @@ final class AppModel: ObservableObject {
             // 把「正在自动重登」显式写出来，用户不会觉得步骤退回去了
             setTaskSubtitle("登录态已过期，正在自动续期…")
             let fresh = try await renewedAccount(force: true)
-            setTaskSubtitle("登录已续期，正在继续…")
+            // 重跑 body 时流水线会从「解包 IPA / 连接设备」重新推进，
+            // 给步骤文案挂上后缀，明确这是自动续期后的重试，不是从头卡住。
+            let previousNote = retryNote
+            retryNote = "（已自动续期，重试中）"
+            defer { retryNote = previousNote }
+            setTaskSubtitle("登录已续期，正在继续…" + retryNote)
             do {
                 let result = try await body(fresh)
                 if announce { banner = "登录态已自动续期，操作已重试成功" }
@@ -1828,10 +1844,10 @@ final class AppModel: ObservableObject {
     /// 令牌还新鲜（离过期 > 45 分钟）时**不校验**，只把 anisette 换成新的：
     /// 校验本身就是一次认证请求，也是 1100 最常见的来源；而 anisette 必须换，
     /// 否则拿着几小时前的机器数据去调开发者接口，照样会被判过期。
-    private func operationAccount() async throws -> AccountState {
+    private func operationAccount(announceProgress: Bool = true) async throws -> AccountState {
         guard let current = account else { throw SLToolError.notSignedIn }
 
-        // 30 秒内复用同一份会话。
+        // 120 秒内复用同一份会话。
         // 批量刷新会为**每个**应用调一次这里，而每次都要 freshen（换 anisette，
         // 一次真实网络请求）。刷 5 个应用 = 5 次白跑，还更容易吃到 1100。
         // 命中 1100 的路径走的是 renewedAccount(force: true)，不经过缓存，不受影响。
@@ -1844,14 +1860,29 @@ final class AppModel: ObservableObject {
         let fresh = !current.session.isExpired
             && (expiry.map { $0.timeIntervalSinceNow > Self.renewLeadTime } ?? false)
         guard fresh else {
+            // 令牌临近/已过期，要静默重登，比单纯换 anisette 更慢，先说明在做什么。
+            if announceProgress { setTaskSubtitle("正在续期登录态（获取 Apple 设备验证）…") }
             let renewed = try await renewedAccount()
             cachedOperationAccount = (renewed, Date())
             return renewed
         }
 
+        // 把黑盒等待拆成可感知阶段：远程要遍历节点、本地硬上限 30 秒，
+        // 不写清楚用户会以为卡在账号准备不动。
+        if announceProgress {
+            setTaskSubtitle(settings.anisetteSource == .local
+                            ? "正在本机生成 Apple 设备验证…"
+                            : "正在获取 Apple 设备验证…")
+        }
         var updated = current
-        if let renewed = try? await AuthService.shared.freshen(current.session, settings: settings) {
+        do {
+            let renewed = try await AuthService.shared.freshen(current.session, settings: settings)
             updated.session = renewed
+            if announceProgress { setTaskSubtitle("设备验证完成，正在继续…") }
+        } catch {
+            // 设备验证失败不直接中断：缓存可能仍可用，交给后续业务请求判定 1100；
+            // 但必须留日志，否则「等了很久又跳自动续期」无法定位。
+            LogStore.shared.warn("Anisette 设备验证获取失败，沿用当前会话：\(error.localizedDescription)")
         }
         cachedOperationAccount = (updated, Date())
         return updated
