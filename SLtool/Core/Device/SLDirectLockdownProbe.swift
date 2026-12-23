@@ -22,6 +22,13 @@ struct SLDirectLockdownProbeResult: Sendable {
     let attempts: [String]
 }
 
+/// 上游连接失败原因；支持字符串字面量，方便在 Result 中直接标注上下文。
+struct SLDirectLockdownError: Error, CustomStringConvertible, ExpressibleByStringLiteral, Sendable {
+    let message: String
+    init(stringLiteral value: String) { message = value }
+    var description: String { message }
+}
+
 /// 一次经 `QueryType` 验证可用的免回环上游路由，供只读探测与转发桥共用。
 struct SLDirectLockdownRoute: Equatable, Sendable {
     let interfaceName: String
@@ -157,7 +164,7 @@ enum SLDirectLockdownProbe {
 
     /// 建立一条到本机 lockdownd 的非回环双栈连接。成功时调用方负责 `close(fd)`。
     /// 探测和转发桥共用同一套 socket 选项与 bind/connect 规则，避免两处行为漂移。
-    static func openUpstream(route: SLDirectLockdownRoute) -> Result<Int32, String> {
+    static func openUpstream(route: SLDirectLockdownRoute) -> Result<Int32, SLDirectLockdownError> {
         let destination = route.destination
         let bindIPv4 = route.sourceIP
         let label = route.label
@@ -227,7 +234,7 @@ enum SLDirectLockdownProbe {
     private static func probeOnce(route: SLDirectLockdownRoute) -> (ok: Bool, log: String) {
         switch openUpstream(route: route) {
         case .failure(let reason):
-            return (false, reason)
+            return (false, reason.message)
         case .success(let fd):
             defer { _ = close(fd) }
             guard sendAll(fd, data: queryTypeFrame(), timeoutMs: ioTimeoutMs) else {
