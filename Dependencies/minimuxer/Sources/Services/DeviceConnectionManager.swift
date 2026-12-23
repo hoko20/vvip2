@@ -70,7 +70,11 @@ actor DeviceConnectionManager {
         }
         let currentProtocol = gateway.pairingFileType
         let currentPort = gateway.servicePort
-        var reachable = NetworkUtils.testTCP(ip: ip, port: currentPort, timeoutMs: deviceProbeTimeout)
+        // 接口/端点扫描是高频探测，即使把设备探测超时调到 8000ms，
+        // 单次 TCP 探测也封顶 1 秒，避免不可达地址让 bind/refresh 空等 8 秒。
+        // 真正判断设备可达性的 isReady.testDeviceConnection 仍使用完整 deviceProbeTimeout。
+        let probeTimeout = min(deviceProbeTimeout, 1000)
+        var reachable = NetworkUtils.testTCP(ip: ip, port: currentPort, timeoutMs: probeTimeout)
 
         if !reachable, let resolver = connectionConfigCache?.resolveServicePort {
             let current = ServicePort(protocolType: currentProtocol, port: currentPort)
@@ -78,7 +82,7 @@ actor DeviceConnectionManager {
 
             if resolved.port != currentPort {
                 // retry probe after resolving new target port
-                let newPortReachable = NetworkUtils.testTCP(ip: ip, port: resolved.port, timeoutMs: deviceProbeTimeout)
+                let newPortReachable = NetworkUtils.testTCP(ip: ip, port: resolved.port, timeoutMs: probeTimeout)
                 if newPortReachable {
                     gateway.setPort(resolved.port, for: currentProtocol)
                     reachable = true

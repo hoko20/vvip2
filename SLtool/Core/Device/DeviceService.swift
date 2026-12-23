@@ -180,17 +180,18 @@ final class DeviceService: ObservableObject {
         if state == .ready, let udid { return udid }
         state = .connecting
 
-        await bind(settings: settings, directBridge: bridge)
-        Minimuxer.shared.set(MinimuxerParams(deviceProbeTimeout: settings.deviceProbeTimeout))
-
         let startedAt = Date()
         do {
+            // 必须在 bind 之前：bindConnectionConfig 内部会立即做一次 TCP 探测，
+            // 若此时探测超时仍是上次的 8000ms，光是不可达地址就要空等 8 秒。
+            Minimuxer.shared.set(MinimuxerParams(deviceProbeTimeout: settings.deviceProbeTimeout))
             // 连接前先做毫秒级通道预检：没有隧道/桥端口不通时立刻给出明确原因，
-            // 不进入 core.start + waitUntilReady 的长重试，避免「测试连接」等一分钟以上。
+            // 不进入 bind / core.start + waitUntilReady 的长重试。
             if settings.useDirectLockdown && bridge == nil {
                 throw SLToolError.deviceUnavailable("免回环直连当前不可用（无可用非回环接口，或 62078/49152 上游不可达）· 请打开 LocalDevVPN 后切换「使用本机隧道」，详情见运行日志")
             }
             try preflight(bridge: bridge, settings: settings)
+            await bind(settings: settings, directBridge: bridge)
             do {
                 let udid = try await startCoreAndWait(pairing: pairing, settings: settings)
                 let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
@@ -201,7 +202,7 @@ final class DeviceService: ObservableObject {
                 guard bridge != nil else { throw error }
                 // 只有 LocalDevVPN 真的存在时才回退；否则强行切到 .localVPN 只会
                 // 再空等一轮 NoVPN，并把「免回环握手失败」误报成「没开 LocalDevVPN」。
-                guard SLDirectLockdownProbe.hasLocalVPNInterface() else {
+                guard isLocalVPNReachable(settings: settings) else {
                     throw SLToolError.deviceUnavailable(
                         "免回环通道握手失败：\(error.localizedDescription) · 可打开 LocalDevVPN 后切到「使用本机隧道」兜底；详情见运行日志「免回环桥」"
                     )
@@ -243,17 +244,28 @@ final class DeviceService: ObservableObject {
             return
         }
         if settings.useLocalVPN || settings.enableEMP {
-            guard SLDirectLockdownProbe.hasLocalVPNInterface() else {
+            guard isLocalVPNReachable(settings: settings) else {
                 throw SLToolError.deviceUnavailable("没有检测到 LocalDevVPN 的隧道。请先打开 LocalDevVPN 并等它连上，再回到这里重试")
             }
             return
         }
         let host = settings.remoteServerIP.isEmpty ? "10.7.0.1" : settings.remoteServerIP
-        let reachable = SLDirectLockdownProbe.isTCPReachable(host: host, port: MinimuxerConstants.lockdowndPort, timeoutMs: 250)
-            || SLDirectLockdownProbe.isTCPReachable(host: host, port: MinimuxerConstants.remotePairingPort, timeoutMs: 250)
-        guard reachable else {
+        guard isPeerReachable(host: host) else {
             throw SLToolError.deviceUnavailable("远程设备地址 \(host)（62078 / 49152）不可达，请打开 LocalDevVPN 或切换「使用本机隧道」")
         }
+    }
+
+    /// 仅看 utun 是否存在会误判：iPhone 上 iCloud/其它 VPN 也会留 utun，
+    /// 必须再确认 LocalDevVPN 的隧道对端（默认 10.7.0.1）真能连通。
+    private func isLocalVPNReachable(settings: Settings) -> Bool {
+        guard SLDirectLockdownProbe.hasLocalVPNInterface() else { return false }
+        let peer = settings.overrideTunnelPeerIP.isEmpty ? "10.7.0.1" : settings.overrideTunnelPeerIP
+        return isPeerReachable(host: peer)
+    }
+
+    private func isPeerReachable(host: String) -> Bool {
+        SLDirectLockdownProbe.isTCPReachable(host: host, port: MinimuxerConstants.lockdowndPort, timeoutMs: 250)
+            || SLDirectLockdownProbe.isTCPReachable(host: host, port: MinimuxerConstants.remotePairingPort, timeoutMs: 250)
     }
 
     /// 启动 minimuxer 核心、等待就绪并挂载 DDI。connect 与免回环回退共用。

@@ -215,14 +215,23 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
             LogStore.shared.warn("免回环桥上游连接失败（端口 \(upstreamPort)）：\(reason)")
         case .success(let upstreamFD):
             defer { _ = close(upstreamFD) }
-            relay(clientFD: clientFD, upstreamFD: upstreamFD, generation: generation)
+            let startedAt = Date()
+            let stats = relay(clientFD: clientFD, upstreamFD: upstreamFD, generation: generation)
+            let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
+            LogStore.shared.info(
+                "免回环桥会话结束：端口 \(upstreamPort)，上行 \(stats.up) B / 下行 \(stats.down) B，"
+                + "先关闭=\(stats.closer)，耗时 \(elapsed) 秒（\(route.label)）"
+            )
         }
     }
 
     /// 双向透明转发，支持半关闭（一端 FIN 后只 shutdown 对端写方向，继续收残数）。
-    private func relay(clientFD: Int32, upstreamFD: Int32, generation: UInt64) {
+    private func relay(clientFD: Int32, upstreamFD: Int32, generation: UInt64) -> (up: Int, down: Int, closer: String) {
         var clientOpen = true
         var upstreamOpen = true
+        var upBytes = 0
+        var downBytes = 0
+        var closer = "generation"
         let chunkSize = 16 * 1024
 
         while isCurrent(generation), clientOpen || upstreamOpen {
@@ -257,17 +266,22 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
                             _ = poll(&out, 1, 200)
                             continue
                         } else {
-                            return
+                            closer = "发送失败 errno=\(errno)"
+                            return (upBytes, downBytes, closer)
                         }
                     }
+                    if fromClient { upBytes += received } else { downBytes += received }
                 } else if received == 0 {
+                    closer = fromClient ? "client" : "upstream"
                     _ = shutdown(toFD, SHUT_WR)
                     if fromClient { clientOpen = false } else { upstreamOpen = false }
                     break
                 } else if errno != EINTR && errno != EAGAIN {
-                    return
+                    closer = "接收失败 errno=\(errno)"
+                    return (upBytes, downBytes, closer)
                 }
             }
         }
+        return (upBytes, downBytes, closer)
     }
 }
