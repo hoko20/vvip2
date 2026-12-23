@@ -183,13 +183,29 @@ final class DeviceService: ObservableObject {
         await bind(settings: settings, directBridge: bridge)
         Minimuxer.shared.set(MinimuxerParams(deviceProbeTimeout: settings.deviceProbeTimeout))
 
+        let startedAt = Date()
         do {
+            // 连接前先做毫秒级通道预检：没有隧道/桥端口不通时立刻给出明确原因，
+            // 不进入 core.start + waitUntilReady 的长重试，避免「测试连接」等一分钟以上。
+            if settings.useDirectLockdown && bridge == nil {
+                throw SLToolError.deviceUnavailable("免回环直连当前不可用（无可用非回环接口，或 62078/49152 上游不可达）· 请打开 LocalDevVPN 后切换「使用本机隧道」，详情见运行日志")
+            }
+            try preflight(bridge: bridge, settings: settings)
             do {
-                return try await startCoreAndWait(pairing: pairing, settings: settings)
+                let udid = try await startCoreAndWait(pairing: pairing, settings: settings)
+                let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
+                let channel = bridge == nil ? "LocalDevVPN/远程" : "免回环桥"
+                LogStore.shared.info("设备连接成功（耗时 \(elapsed) 秒，通道 \(channel)）")
+                return udid
             } catch {
                 guard bridge != nil else { throw error }
-                // 桥能起来但完整握手失败（配对/DDI 等）：临时切到 LocalDevVPN 回退，
-                // 即使开关互斥把「使用本机隧道」关掉了也能兜住，不让用户卡住。
+                // 只有 LocalDevVPN 真的存在时才回退；否则强行切到 .localVPN 只会
+                // 再空等一轮 NoVPN，并把「免回环握手失败」误报成「没开 LocalDevVPN」。
+                guard SLDirectLockdownProbe.hasLocalVPNInterface() else {
+                    throw SLToolError.deviceUnavailable(
+                        "免回环通道握手失败：\(error.localizedDescription) · 可打开 LocalDevVPN 后切到「使用本机隧道」兜底；详情见运行日志「免回环桥」"
+                    )
+                }
                 LogStore.shared.warn("免回环通道连接失败，自动回退 LocalDevVPN：\(error.localizedDescription)")
                 SLDirectLockdownBridge.shared.stop()
                 await bind(settings: settings, directBridge: nil, forceLocalVPN: true)
@@ -197,7 +213,9 @@ final class DeviceService: ObservableObject {
                 state = .connecting
                 try? await Minimuxer.shared.core.stop()
                 try? await Minimuxer.shared.emproxy.stop()
-                return try await startCoreAndWait(pairing: pairing, settings: settings)
+                let udid = try await startCoreAndWait(pairing: pairing, settings: settings)
+                LogStore.shared.info("设备连接成功（回退 LocalDevVPN，耗时 \(String(format: "%.1f", Date().timeIntervalSince(startedAt))) 秒）")
+                return udid
             }
         } catch {
             didStart = false
@@ -205,8 +223,36 @@ final class DeviceService: ObservableObject {
             await bind(settings: settings, directBridge: nil)
             let text = describe(error)
             state = .failed(text)
-            LogStore.shared.error("设备连接失败：\(text)")
+            let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
+            let channel = bridge == nil ? "LocalDevVPN/远程" : "免回环桥"
+            LogStore.shared.error("设备连接失败（耗时 \(elapsed) 秒，通道 \(channel)）：\(text)")
             throw SLToolError.deviceUnavailable(text)
+        }
+    }
+
+    /// 连接前快速判定当前通道是否具备最起码的可达性（不启动设备握手）。
+    private func preflight(bridge: SLDirectLockdownBridge.Info?, settings: Settings) throws {
+        if let bridge {
+            guard SLDirectLockdownProbe.isTCPReachable(host: bridge.host, port: bridge.lockdownPort) else {
+                throw SLToolError.deviceUnavailable("免回环桥 lockdown 端口不可达（\(bridge.host):\(bridge.lockdownPort)），请打开 LocalDevVPN 兜底")
+            }
+            guard SLDirectLockdownProbe.isTCPReachable(host: bridge.host, port: bridge.remotePairingPort) else {
+                throw SLToolError.deviceUnavailable("免回环桥远程配对端口不可达（\(bridge.host):\(bridge.remotePairingPort)），请打开 LocalDevVPN 兜底")
+            }
+            LogStore.shared.info("免回环桥端口预检通过：\(bridge.lockdownPort) / \(bridge.remotePairingPort)")
+            return
+        }
+        if settings.useLocalVPN || settings.enableEMP {
+            guard SLDirectLockdownProbe.hasLocalVPNInterface() else {
+                throw SLToolError.deviceUnavailable("没有检测到 LocalDevVPN 的隧道。请先打开 LocalDevVPN 并等它连上，再回到这里重试")
+            }
+            return
+        }
+        let host = settings.remoteServerIP.isEmpty ? "10.7.0.1" : settings.remoteServerIP
+        let reachable = SLDirectLockdownProbe.isTCPReachable(host: host, port: MinimuxerConstants.lockdowndPort, timeoutMs: 250)
+            || SLDirectLockdownProbe.isTCPReachable(host: host, port: MinimuxerConstants.remotePairingPort, timeoutMs: 250)
+        guard reachable else {
+            throw SLToolError.deviceUnavailable("远程设备地址 \(host)（62078 / 49152）不可达，请打开 LocalDevVPN 或切换「使用本机隧道」")
         }
     }
 
@@ -456,10 +502,18 @@ final class DeviceService: ObservableObject {
                 lastError = "设备无响应"
             case .failure(let error):
                 lastError = describe(error)
+                // 终态错误多等也不会自愈，立刻失败，避免「测试连接」空转。
+                if case .noVPN = error {
+                    throw SLToolError.deviceUnavailable(lastError)
+                }
                 // 无桥、无 endpoint（LocalDevVPN 没连上）时没必要空等 6 轮 × 2 秒，
                 // 留一轮给网络监听更新 endpoint 后立即给出明确提示。
                 if attempt >= 1, config.directBridgePort == nil, case .noDevice = error {
                     throw SLToolError.deviceUnavailable("找不到设备地址 · 请打开「使用本机隧道」并确认 LocalDevVPN 已连接")
+                }
+                // 桥模式下对端不可达（例如 49152 握手失败）同样留一轮即止。
+                if attempt >= 1, config.directBridgePort != nil, case .notReachable = error {
+                    throw SLToolError.deviceUnavailable(lastError)
                 }
             }
             if attempt < 5 {

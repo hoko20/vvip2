@@ -81,6 +81,55 @@ enum SLDirectLockdownProbe {
         await Task.detached(priority: .utility) { resolveBestRouteSync() }.value
     }
 
+    /// 是否存在 LocalDevVPN 建立的 utun / ipsec 接口。毫秒级，供连接前快速判定。
+    static func hasLocalVPNInterface() -> Bool {
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifap) == 0, let first = ifap else { return false }
+        defer { freeifaddrs(ifap) }
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let pointer = cursor {
+            let entry = pointer.pointee
+            defer { cursor = entry.ifa_next }
+            let name = String(cString: entry.ifa_name)
+            if name.hasPrefix("utun") || name.hasPrefix("ipsec") { return true }
+        }
+        return false
+    }
+
+    /// 极短的 TCP 可达性预检（默认 200ms），避免进入 minimuxer 的长重试循环。
+    /// 仅用于 IPv4 本机桥端口或隧道对端，不做任何协议握手。
+    static func isTCPReachable(host: String, port: UInt16, timeoutMs: Int32 = 200) -> Bool {
+        guard !host.isEmpty, port > 0 else { return false }
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { _ = close(fd) }
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        guard host.withCString({ inet_pton(AF_INET, $0, &addr.sin_addr) }) == 1 else { return false }
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if rc == 0 { return true }
+        let err = errno
+        guard err == EINPROGRESS || err == EWOULDBLOCK else { return false }
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        guard poll(&pfd, 1, timeoutMs) > 0 else { return false }
+        var soError: Int32 = 0
+        var length = socklen_t(MemoryLayout<Int32>.size)
+        _ = getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &length)
+        return soError == 0
+    }
+
     private static func resolveBestRouteSync() -> (route: SLDirectLockdownRoute?, attempts: [String]) {
         let interfaces = nonLoopbackIPv4Interfaces()
         var attempts: [String] = []
