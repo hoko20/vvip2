@@ -240,6 +240,10 @@ struct Settings: Codable {
     var clientInfoSourceJSON: String = ""
     var xcodeVersion: String = "26.0 (26A242)"
     var useLocalVPN: Bool = true
+    /// 优先使用免回环直连（本机高位端口转发到 lockdownd 62078），
+    /// 仅在连上 Wi-Fi 或开启个人热点时可用；探测/连接失败自动回退 LocalDevVPN。
+    /// 默认关，老配置缺字段自动落 false，零回归。
+    var useDirectLockdown: Bool = false
     /// 是否启用 App 内 EMProxy；SideStore 默认关闭，交给 LocalDevVPN 的真实隧道
     var enableEMP: Bool = false
     /// DDI 下载镜像前缀（空 = 直连 GitHub）
@@ -330,6 +334,7 @@ struct Settings: Codable {
         clientInfoSourceJSON = try c.decodeIfPresent(String.self, forKey: .clientInfoSourceJSON) ?? ""
         xcodeVersion = try c.decodeIfPresent(String.self, forKey: .xcodeVersion) ?? "26.0 (26A242)"
         useLocalVPN = try c.decodeIfPresent(Bool.self, forKey: .useLocalVPN) ?? true
+        useDirectLockdown = try c.decodeIfPresent(Bool.self, forKey: .useDirectLockdown) ?? false
         enableEMP = try c.decodeIfPresent(Bool.self, forKey: .enableEMP) ?? false
         ddiMirrorPrefix = try c.decodeIfPresent(String.self, forKey: .ddiMirrorPrefix) ?? ""
         selfUpdateURL = try c.decodeIfPresent(String.self, forKey: .selfUpdateURL) ?? ""

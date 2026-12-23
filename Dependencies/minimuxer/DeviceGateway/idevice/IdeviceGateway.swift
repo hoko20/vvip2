@@ -582,7 +582,9 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         }
 
         var provider: OpaquePointer? = nil
-        let provErr = try withSockaddr(ip: deviceEndpointIp, port: MinimuxerConstants.lockdowndPort) { sockaddrPtr, _ in
+        // 走本机免回环转发桥时，端口由 gateway.setPort(_, for: .lockdown) 改写；
+        // 默认仍是 62078，原 LocalDevVPN 路径行为完全不变。
+        let provErr = try withSockaddr(ip: deviceEndpointIp, port: getPort(for: .lockdown)) { sockaddrPtr, _ in
             sockaddrPtr.withMemoryRebound(to: idevice_sockaddr.self, capacity: 1) { reboundPtr in
                 return idevice_tcp_provider_new(reboundPtr, tempPairingFile, MinimuxerConstants.appName, &provider)
             }
@@ -1469,9 +1471,10 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             throw IdeviceGatewayError(.connectionFailed, reason: "Temporary pairing file was nil")
         }
 
-        verboseLog("[IdeviceGateway] creating TCP provider to \(deviceEndpointIp):\(MinimuxerConstants.lockdowndPort)...")
+        let lockdownPort = getPort(for: .lockdown)
+        verboseLog("[IdeviceGateway] creating TCP provider to \(deviceEndpointIp):\(lockdownPort)...")
         var provider: OpaquePointer? = nil
-        let provErr = try withSockaddr(ip: deviceEndpointIp, port: MinimuxerConstants.lockdowndPort) { sockaddrPtr, _ in
+        let provErr = try withSockaddr(ip: deviceEndpointIp, port: lockdownPort) { sockaddrPtr, _ in
             sockaddrPtr.withMemoryRebound(to: idevice_sockaddr.self, capacity: 1) { reboundPtr in
                 return idevice_tcp_provider_new(reboundPtr, tempPairingFile, MinimuxerConstants.appName, &provider)
             }

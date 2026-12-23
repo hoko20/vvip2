@@ -22,8 +22,18 @@ struct SLDirectLockdownProbeResult: Sendable {
     let attempts: [String]
 }
 
+/// 一次经 `QueryType` 验证可用的免回环上游路由，供只读探测与转发桥共用。
+struct SLDirectLockdownRoute: Equatable, Sendable {
+    let interfaceName: String
+    let sourceIP: String
+    /// 探测成功的 IPv4-mapped IPv6 目标（`::ffff:<ifaceIP>` 或 `::ffff:0.0.0.0`）
+    let destination: String
+
+    var label: String { "\(interfaceName)[\(sourceIP)] → \(destination)" }
+}
+
 enum SLDirectLockdownProbe {
-    private static let lockdownPort: UInt16 = 62078
+    static let lockdownPort: UInt16 = 62078
     private static let connectTimeoutMs: Int32 = 600
     private static let ioTimeoutMs: Int32 = 900
     private static let maxFrameBytes = 1_048_576
@@ -32,63 +42,62 @@ enum SLDirectLockdownProbe {
     static func run() async -> SLDirectLockdownProbeResult {
         let iosVersion = await MainActor.run { UIDevice.current.systemVersion }
         return await Task.detached(priority: .utility) {
-            perform(iosVersion: iosVersion)
-        }.value
-    }
-
-    private static func perform(iosVersion: String) -> SLDirectLockdownProbeResult {
-        let interfaces = nonLoopbackIPv4Interfaces()
-        var attempts: [String] = []
-
-        guard !interfaces.isEmpty else {
+            let found = resolveBestRouteSync()
+            if let route = found.route {
+                return SLDirectLockdownProbeResult(
+                    reachable: true,
+                    interfaceName: route.interfaceName,
+                    sourceIP: route.sourceIP,
+                    destination: route.destination,
+                    iosVersion: iosVersion,
+                    detail: "当前设备支持免回环直连（接口 \(route.interfaceName)，源 \(route.sourceIP)）",
+                    attempts: found.attempts
+                )
+            }
+            let detail = found.attempts.isEmpty
+                ? "没有可用的非回环 IPv4 接口（连上 Wi-Fi 或开启个人热点后可再试）"
+                : "当前设备不支持免回环直连，请继续使用 LocalDevVPN"
             return SLDirectLockdownProbeResult(
                 reachable: false,
                 interfaceName: nil,
                 sourceIP: nil,
                 destination: nil,
                 iosVersion: iosVersion,
-                detail: "没有可用的非回环 IPv4 接口（连上 Wi-Fi 或开启个人热点后可再试）",
-                attempts: []
+                detail: detail,
+                attempts: found.attempts
             )
-        }
+        }.value
+    }
+
+    /// 后台找一条经 `QueryType` 验证过的可用路由，供转发桥启动前复用。
+    static func resolveBestRoute() async -> (route: SLDirectLockdownRoute?, attempts: [String]) {
+        await Task.detached(priority: .utility) { resolveBestRouteSync() }.value
+    }
+
+    private static func resolveBestRouteSync() -> (route: SLDirectLockdownRoute?, attempts: [String]) {
+        let interfaces = nonLoopbackIPv4Interfaces()
+        var attempts: [String] = []
+        guard !interfaces.isEmpty else { return (nil, attempts) }
 
         // 每个候选接口试两种目标（::ffff:<接口IP> 与 ::ffff:0.0.0.0），均绑定非回环源地址。
         // 与 ldprobe 对非点对点 IPv4 接口的验证组合一致，最多 4 次短超时探测。
         for iface in interfaces.prefix(2) {
-            let combinations: [(destination: String, bindSource: String?)] = [
-                ("::ffff:\(iface.ip)", iface.ip),
-                ("::ffff:0.0.0.0", iface.ip)
+            let combinations = [
+                "::ffff:\(iface.ip)",
+                "::ffff:0.0.0.0"
             ]
-            for combo in combinations {
-                let outcome = probeOnce(
-                    destination: combo.destination,
-                    bindIPv4: combo.bindSource,
-                    label: "\(iface.name)[\(iface.ip)] → \(combo.destination)"
+            for destination in combinations {
+                let route = SLDirectLockdownRoute(
+                    interfaceName: iface.name,
+                    sourceIP: iface.ip,
+                    destination: destination
                 )
+                let outcome = probeOnce(route: route)
                 attempts.append(outcome.log)
-                if outcome.ok {
-                    return SLDirectLockdownProbeResult(
-                        reachable: true,
-                        interfaceName: iface.name,
-                        sourceIP: iface.ip,
-                        destination: combo.destination,
-                        iosVersion: iosVersion,
-                        detail: "当前设备支持免回环直连（接口 \(iface.name)，源 \(iface.ip)）",
-                        attempts: attempts
-                    )
-                }
+                if outcome.ok { return (route, attempts) }
             }
         }
-
-        return SLDirectLockdownProbeResult(
-            reachable: false,
-            interfaceName: nil,
-            sourceIP: nil,
-            destination: nil,
-            iosVersion: iosVersion,
-            detail: "当前设备不支持免回环直连，请继续使用 LocalDevVPN",
-            attempts: attempts
-        )
+        return (nil, attempts)
     }
 
     // MARK: - 接口枚举
@@ -146,14 +155,16 @@ enum SLDirectLockdownProbe {
 
     // MARK: - 单次探测
 
-    private static func probeOnce(
-        destination: String,
-        bindIPv4: String?,
-        label: String
-    ) -> (ok: Bool, log: String) {
+    /// 建立一条到本机 lockdownd 的非回环双栈连接。成功时调用方负责 `close(fd)`。
+    /// 探测和转发桥共用同一套 socket 选项与 bind/connect 规则，避免两处行为漂移。
+    static func openUpstream(route: SLDirectLockdownRoute) -> Result<Int32, String> {
+        let destination = route.destination
+        let bindIPv4 = route.sourceIP
+        let label = route.label
         let fd = socket(AF_INET6, SOCK_STREAM, 0)
-        guard fd >= 0 else { return (false, "\(label): socket errno=\(errno)") }
-        defer { close(fd) }
+        guard fd >= 0 else { return .failure("\(label): socket errno=\(errno)") }
+        var handedOff = false
+        defer { if !handedOff { _ = close(fd) } }
 
         var noSigPipe: Int32 = 1
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
@@ -162,32 +173,30 @@ enum SLDirectLockdownProbe {
         _ = setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, socklen_t(MemoryLayout<Int32>.size))
 
         var loIndex = if_nametoindex("lo0")
-        guard loIndex != 0 else { return (false, "\(label): 找不到 lo0") }
+        guard loIndex != 0 else { return .failure("\(label): 找不到 lo0") }
         let boundIf = setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &loIndex, socklen_t(MemoryLayout<UInt32>.size))
-        guard boundIf == 0 else { return (false, "\(label): IPV6_BOUND_IF errno=\(errno)") }
+        guard boundIf == 0 else { return .failure("\(label): IPV6_BOUND_IF errno=\(errno)") }
 
-        if let bindIPv4 {
-            var source = sockaddr_in6()
-            source.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
-            source.sin6_family = sa_family_t(AF_INET6)
-            let mapped = "::ffff:\(bindIPv4)"
-            guard mapped.withCString({ inet_pton(AF_INET6, $0, &source.sin6_addr) }) == 1 else {
-                return (false, "\(label): 无效源地址 \(mapped)")
-            }
-            let rc = withUnsafePointer(to: &source) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
-                }
-            }
-            guard rc == 0 else { return (false, "\(label): bind errno=\(errno)") }
+        var source = sockaddr_in6()
+        source.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        source.sin6_family = sa_family_t(AF_INET6)
+        let mapped = "::ffff:\(bindIPv4)"
+        guard mapped.withCString({ inet_pton(AF_INET6, $0, &source.sin6_addr) }) == 1 else {
+            return .failure("\(label): 无效源地址 \(mapped)")
         }
+        let bindRC = withUnsafePointer(to: &source) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            }
+        }
+        guard bindRC == 0 else { return .failure("\(label): bind errno=\(errno)") }
 
         var target = sockaddr_in6()
         target.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
         target.sin6_family = sa_family_t(AF_INET6)
         target.sin6_port = lockdownPort.bigEndian
         guard destination.withCString({ inet_pton(AF_INET6, $0, &target.sin6_addr) }) == 1 else {
-            return (false, "\(label): 无效目的地址 \(destination)")
+            return .failure("\(label): 无效目的地址 \(destination)")
         }
 
         let flags = fcntl(fd, F_GETFL, 0)
@@ -200,27 +209,38 @@ enum SLDirectLockdownProbe {
         if connectRC != 0 {
             let err = errno
             guard err == EINPROGRESS || err == EWOULDBLOCK else {
-                return (false, "\(label): connect errno=\(err)")
+                return .failure("\(label): connect errno=\(err)")
             }
             var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
             let polled = poll(&pfd, 1, connectTimeoutMs)
-            guard polled > 0 else { return (false, "\(label): connect 超时") }
+            guard polled > 0 else { return .failure("\(label): connect 超时") }
             var soError: Int32 = 0
             var length = socklen_t(MemoryLayout<Int32>.size)
             _ = getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &length)
-            guard soError == 0 else { return (false, "\(label): connect SO_ERROR=\(soError)") }
+            guard soError == 0 else { return .failure("\(label): connect SO_ERROR=\(soError)") }
         }
 
-        guard sendAll(fd, data: queryTypeFrame(), timeoutMs: ioTimeoutMs) else {
-            return (false, "\(label): 发送 QueryType 失败 errno=\(errno)")
+        handedOff = true
+        return .success(fd)
+    }
+
+    private static func probeOnce(route: SLDirectLockdownRoute) -> (ok: Bool, log: String) {
+        switch openUpstream(route: route) {
+        case .failure(let reason):
+            return (false, reason)
+        case .success(let fd):
+            defer { _ = close(fd) }
+            guard sendAll(fd, data: queryTypeFrame(), timeoutMs: ioTimeoutMs) else {
+                return (false, "\(route.label): 发送 QueryType 失败 errno=\(errno)")
+            }
+            guard let response = readFrame(fd, timeoutMs: ioTimeoutMs) else {
+                return (false, "\(route.label): 未收到 lockdownd 响应")
+            }
+            guard response.range(of: Data("com.apple.mobile.lockdown".utf8)) != nil else {
+                return (false, "\(route.label): 响应不是 lockdown 服务")
+            }
+            return (true, "\(route.label): 命中 com.apple.mobile.lockdown")
         }
-        guard let response = readFrame(fd, timeoutMs: ioTimeoutMs) else {
-            return (false, "\(label): 未收到 lockdownd 响应")
-        }
-        guard response.range(of: Data("com.apple.mobile.lockdown".utf8)) != nil else {
-            return (false, "\(label): 响应不是 lockdown 服务")
-        }
-        return (true, "\(label): 命中 com.apple.mobile.lockdown")
     }
 
     /// 4 字节大端长度 + plist 的 lockdown 帧。

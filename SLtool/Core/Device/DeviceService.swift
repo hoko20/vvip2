@@ -85,6 +85,8 @@ final class TunnelConfig: @unchecked Sendable {
     var remoteServerIp = "10.7.0.1"
     var remoteReachable = false
     var useLocalVPN = true
+    /// 免回环本机转发桥端口；非 nil 时连接模式临时切到 .remoteServer(127.0.0.1)
+    var directBridgePort: UInt16?
 }
 
 /// 设备通道：启动 minimuxer、挂载 DDI、安装/卸载应用。
@@ -151,64 +153,113 @@ final class DeviceService: ObservableObject {
             activePairing = pairing.content
         }
 
+        // 开关关闭或探测失败时，确保不残留上一次的免回环桥与端口改写。
+        // 每次连接都重验路由：Wi-Fi ↔ 个人热点切换后 en0/bridge100 会变化，
+        // 旧桥虽仍在监听，但上游 bind 的源地址已失效，必须重新探测并重建。
+        let bridge: SLDirectLockdownBridge.Info?
+        if settings.useDirectLockdown {
+            bridge = await SLDirectLockdownBridge.shared.startIfAvailable(forceRefresh: true)
+            if bridge == nil {
+                LogStore.shared.warn("免回环直连当前不可用，使用 LocalDevVPN 隧道")
+            }
+        } else {
+            SLDirectLockdownBridge.shared.stop()
+            bridge = nil
+        }
+
+        // 桥端口或开关发生变化时，已建立的 minimuxer 通道必须重建；
+        // 否则直接复用 .ready，避免每次刷新都重走 DDI 挂载。
+        if config.directBridgePort != bridge?.port {
+            didStart = false
+            state = .idle
+            self.udid = nil
+        }
         if state == .ready, let udid { return udid }
         state = .connecting
 
-        do {
-            await bind(settings: settings)
-            Minimuxer.shared.set(MinimuxerParams(deviceProbeTimeout: settings.deviceProbeTimeout))
+        await bind(settings: settings, directBridge: bridge)
+        Minimuxer.shared.set(MinimuxerParams(deviceProbeTimeout: settings.deviceProbeTimeout))
 
-            if !didStart {
-                // 之前可能已启动过（换配对 / 退出登录后再连），先彻底停掉再重建
+        do {
+            do {
+                return try await startCoreAndWait(pairing: pairing, settings: settings)
+            } catch {
+                guard bridge != nil else { throw error }
+                // 桥能起来但完整握手失败（配对/DDI 等）：自动回退原隧道，不让用户卡住
+                LogStore.shared.warn("免回环通道连接失败，自动回退 LocalDevVPN：\(error.localizedDescription)")
+                SLDirectLockdownBridge.shared.stop()
+                await bind(settings: settings, directBridge: nil)
+                didStart = false
+                state = .connecting
                 try? await Minimuxer.shared.core.stop()
                 try? await Minimuxer.shared.emproxy.stop()
-
-                // 与 SideStore 一致：默认不启 EMProxy，走 LocalDevVPN 提供的真实隧道；
-                // 只有显式打开 enableEMP 时才在本机起回环代理
-                if settings.enableEMP {
-                    let peer = settings.overrideTunnelPeerIP.isEmpty
-                        ? (config.tunnelPeerIp ?? "")
-                        : settings.overrideTunnelPeerIP
-                    Minimuxer.shared.emproxy.setHandshakeClient(host: peer,
-                                                                port: MinimuxerConstants.lockdowndPort,
-                                                                enabled: !peer.isEmpty)
-                    LogStore.shared.info("启动本机 EMProxy…")
-                    try await Minimuxer.shared.emproxy.start()
-                } else {
-                    LogStore.shared.info("使用 LocalDevVPN 隧道（未启用 EMProxy）")
-                }
-
-                LogStore.shared.info("启动设备通道…（\(pairing.modeText)）")
-                do {
-                    try await Minimuxer.shared.core.start(pairingFile: pairing.content,
-                                                          mountPath: AppPaths.documents.path)
-                } catch {
-                    // 远程配对偶发握手失败，等一秒重试一次（对应 SideStore 的 withRemotePairingRetry）
-                    guard pairing.isRemote else { throw error }
-                    LogStore.shared.warn("远程配对握手失败，1.5 秒后重试：\(error.localizedDescription)")
-                    try? await Task.sleep(nanoseconds: 1_500_000_000)
-                    try await Minimuxer.shared.core.start(pairingFile: pairing.content,
-                                                          mountPath: AppPaths.documents.path)
-                }
-                didStart = true
+                return try await startCoreAndWait(pairing: pairing, settings: settings)
             }
-
-            try await waitUntilReady()
-
-            let id = try await Minimuxer.shared.core.fetchUDID()
-            try await Minimuxer.shared.core.mountDDI(docsPath: AppPaths.documents.path)
-
-            udid = id
-            state = .ready
-            LogStore.shared.info("设备已连接 UDID \(id)")
-            return id
         } catch {
             didStart = false
+            SLDirectLockdownBridge.shared.stop()
+            await bind(settings: settings, directBridge: nil)
             let text = describe(error)
             state = .failed(text)
             LogStore.shared.error("设备连接失败：\(text)")
             throw SLToolError.deviceUnavailable(text)
         }
+    }
+
+    /// 启动 minimuxer 核心、等待就绪并挂载 DDI。connect 与免回环回退共用。
+    private func startCoreAndWait(pairing: PairingFile, settings: Settings) async throws -> String {
+        if !didStart {
+            // 之前可能已启动过（换配对 / 退出登录后再连），先彻底停掉再重建
+            try? await Minimuxer.shared.core.stop()
+            try? await Minimuxer.shared.emproxy.stop()
+
+            // 与 SideStore 一致：默认不启 EMProxy，走 LocalDevVPN 提供的真实隧道；
+            // 只有显式打开 enableEMP 时才在本机起回环代理
+            // 免回环桥与 EMProxy 互斥：EMProxy 的握手探测写死 62078，
+            // 两者同时开会互相干扰，桥模式下直接不启 EMProxy。
+            if settings.enableEMP && config.directBridgePort == nil {
+                let peer = settings.overrideTunnelPeerIP.isEmpty
+                    ? (config.tunnelPeerIp ?? "")
+                    : settings.overrideTunnelPeerIP
+                Minimuxer.shared.emproxy.setHandshakeClient(host: peer,
+                                                            port: MinimuxerConstants.lockdowndPort,
+                                                            enabled: !peer.isEmpty)
+                LogStore.shared.info("启动本机 EMProxy…")
+                try await Minimuxer.shared.emproxy.start()
+            } else {
+                LogStore.shared.info(config.directBridgePort == nil
+                                     ? "使用 LocalDevVPN 隧道（未启用 EMProxy）"
+                                     : "使用免回环直连桥（未启用 EMProxy）")
+            }
+
+            LogStore.shared.info("启动设备通道…（\(pairing.modeText)）")
+            do {
+                try await Minimuxer.shared.core.start(pairingFile: pairing.content,
+                                                      mountPath: AppPaths.documents.path)
+            } catch {
+                // 远程配对偶发握手失败，等一秒重试一次（对应 SideStore 的 withRemotePairingRetry）
+                guard pairing.isRemote else { throw error }
+                LogStore.shared.warn("远程配对握手失败，1.5 秒后重试：\(error.localizedDescription)")
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                try await Minimuxer.shared.core.start(pairingFile: pairing.content,
+                                                      mountPath: AppPaths.documents.path)
+            }
+            didStart = true
+
+            // core.start 内部已启动 network 监听；主动刷新一次 endpoint，
+            // 避免桥/VPN 切换后还要等下一次 NWPath 事件才更新 deviceEndpointIp。
+            await Minimuxer.shared.network.refreshEndpoint()
+        }
+
+        try await waitUntilReady()
+
+        let id = try await Minimuxer.shared.core.fetchUDID()
+        try await Minimuxer.shared.core.mountDDI(docsPath: AppPaths.documents.path)
+
+        udid = id
+        state = .ready
+        LogStore.shared.info("设备已连接 UDID \(id)")
+        return id
     }
 
     /// - Parameter onUploaded: IPA 完整上传后、下发安装指令前调用。
@@ -382,6 +433,8 @@ final class DeviceService: ObservableObject {
         udid = nil
         didStart = false
         activePairing = nil
+        SLDirectLockdownBridge.shared.stop()
+        restoreDefaultGatewayPorts()
     }
 
     private func waitUntilReady() async throws {
@@ -407,10 +460,30 @@ final class DeviceService: ObservableObject {
         throw SLToolError.deviceUnavailable(lastError)
     }
 
-    private func bind(settings: Settings) async {
+    /// 桥关闭后必须把 gateway 的 lockdown/unknown 端口恢复为系统默认，
+    /// 否则下一次 LocalDevVPN 连接会继续去连已关闭的桥端口。
+    private func restoreDefaultGatewayPorts() {
+        config.directBridgePort = nil
+        Minimuxer.shared.gateway.setPort(MinimuxerConstants.lockdowndPort, for: .lockdown)
+        Minimuxer.shared.gateway.setPort(MinimuxerConstants.remotePairingPort, for: .unknown)
+    }
+
+    private func bind(settings: Settings, directBridge: SLDirectLockdownBridge.Info?) async {
         config.useLocalVPN = settings.useLocalVPN
         config.overrideTunnelPeerIp = settings.overrideTunnelPeerIP
         config.remoteServerIp = settings.remoteServerIP
+        config.directBridgePort = directBridge?.port
+
+        if let bridge = directBridge {
+            // 复用 minimuxer 既有的 .remoteServer 模式：endpoint 指向 127.0.0.1，
+            // 端口指向本机桥，IdeviceGateway 则通过 getPort(for: .lockdown) 取到桥端口。
+            // .unknown 同时设置，保证 pairing 加载前 tcpProbe 也探桥端口。
+            config.remoteServerIp = bridge.host
+            Minimuxer.shared.gateway.setPort(bridge.port, for: .lockdown)
+            Minimuxer.shared.gateway.setPort(bridge.port, for: .unknown)
+        } else {
+            restoreDefaultGatewayPorts()
+        }
 
         let binding = ConnectionConfigBinding(
             setTunnelIfaceIp: { [config] value in config.tunnelIfaceIp = value },
@@ -422,8 +495,17 @@ final class DeviceService: ObservableObject {
             setRemoteReachable: { [config] value in config.remoteReachable = value },
             getOverrideTunnelPeerIp: { [config] in config.overrideTunnelPeerIp },
             setOverrideTunnelPeerReachable: { [config] value in config.overrideTunnelPeerReachable = value },
-            getConnectionMode: { [config] in config.useLocalVPN ? .localVPN : .remoteServer },
-            resolveServicePort: nil
+            getConnectionMode: { [config] in
+                config.directBridgePort == nil && config.useLocalVPN ? .localVPN : .remoteServer
+            },
+            resolveServicePort: { [config] servicePort in
+                // 只在桥模式下改 lockdown/unknown 端口；绝不动 .rppairing 端口，
+                // 否则会把 minimuxer 的远程配对端口误改成桥端口。
+                if let port = config.directBridgePort, servicePort.protocolType != .rppairing {
+                    return ServicePort(protocolType: servicePort.protocolType, port: port)
+                }
+                return servicePort
+            }
         )
         await Minimuxer.shared.core.bindConnectionConfig(binding)
     }

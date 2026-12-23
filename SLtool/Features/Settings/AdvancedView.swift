@@ -72,6 +72,17 @@ struct AdvancedView: View {
                 }
                 .tint(SLTheme.accent)
 
+                Toggle(isOn: binding(\.useDirectLockdown)) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("优先免回环直连（Wi-Fi / 热点）")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text("连上 Wi-Fi 或开启个人热点时不再需要 LocalDevVPN；探测或连接失败自动回退。原生直装仍需 LocalDevVPN")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .tint(SLTheme.accent)
+
                 Toggle(isOn: binding(\.enableEMP)) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("启用 EMProxy（高级）")
