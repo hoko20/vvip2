@@ -23,9 +23,8 @@ struct SLDirectLockdownProbeResult: Sendable {
 }
 
 /// 上游连接失败原因；支持字符串字面量，方便在 Result 中直接标注上下文。
-struct SLDirectLockdownError: Error, CustomStringConvertible, ExpressibleByStringLiteral, Sendable {
+struct SLDirectLockdownError: Error, CustomStringConvertible, Sendable {
     let message: String
-    init(stringLiteral value: String) { message = value }
     var description: String { message }
 }
 
@@ -162,6 +161,10 @@ enum SLDirectLockdownProbe {
 
     // MARK: - 单次探测
 
+    private static func fail(_ message: String) -> Result<Int32, SLDirectLockdownError> {
+        .failure(SLDirectLockdownError(message: message))
+    }
+
     /// 建立一条到本机 lockdownd 的非回环双栈连接。成功时调用方负责 `close(fd)`。
     /// 探测和转发桥共用同一套 socket 选项与 bind/connect 规则，避免两处行为漂移。
     static func openUpstream(route: SLDirectLockdownRoute) -> Result<Int32, SLDirectLockdownError> {
@@ -169,7 +172,7 @@ enum SLDirectLockdownProbe {
         let bindIPv4 = route.sourceIP
         let label = route.label
         let fd = socket(AF_INET6, SOCK_STREAM, 0)
-        guard fd >= 0 else { return .failure("\(label): socket errno=\(errno)") }
+        guard fd >= 0 else { return fail("\(label): socket errno=\(errno)") }
         var handedOff = false
         defer { if !handedOff { _ = close(fd) } }
 
@@ -180,30 +183,30 @@ enum SLDirectLockdownProbe {
         _ = setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, socklen_t(MemoryLayout<Int32>.size))
 
         var loIndex = if_nametoindex("lo0")
-        guard loIndex != 0 else { return .failure("\(label): 找不到 lo0") }
+        guard loIndex != 0 else { return fail("\(label): 找不到 lo0") }
         let boundIf = setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &loIndex, socklen_t(MemoryLayout<UInt32>.size))
-        guard boundIf == 0 else { return .failure("\(label): IPV6_BOUND_IF errno=\(errno)") }
+        guard boundIf == 0 else { return fail("\(label): IPV6_BOUND_IF errno=\(errno)") }
 
         var source = sockaddr_in6()
         source.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
         source.sin6_family = sa_family_t(AF_INET6)
         let mapped = "::ffff:\(bindIPv4)"
         guard mapped.withCString({ inet_pton(AF_INET6, $0, &source.sin6_addr) }) == 1 else {
-            return .failure("\(label): 无效源地址 \(mapped)")
+            return fail("\(label): 无效源地址 \(mapped)")
         }
         let bindRC = withUnsafePointer(to: &source) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
             }
         }
-        guard bindRC == 0 else { return .failure("\(label): bind errno=\(errno)") }
+        guard bindRC == 0 else { return fail("\(label): bind errno=\(errno)") }
 
         var target = sockaddr_in6()
         target.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
         target.sin6_family = sa_family_t(AF_INET6)
         target.sin6_port = lockdownPort.bigEndian
         guard destination.withCString({ inet_pton(AF_INET6, $0, &target.sin6_addr) }) == 1 else {
-            return .failure("\(label): 无效目的地址 \(destination)")
+            return fail("\(label): 无效目的地址 \(destination)")
         }
 
         let flags = fcntl(fd, F_GETFL, 0)
@@ -216,15 +219,15 @@ enum SLDirectLockdownProbe {
         if connectRC != 0 {
             let err = errno
             guard err == EINPROGRESS || err == EWOULDBLOCK else {
-                return .failure("\(label): connect errno=\(err)")
+                return fail("\(label): connect errno=\(err)")
             }
             var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
             let polled = poll(&pfd, 1, connectTimeoutMs)
-            guard polled > 0 else { return .failure("\(label): connect 超时") }
+            guard polled > 0 else { return fail("\(label): connect 超时") }
             var soError: Int32 = 0
             var length = socklen_t(MemoryLayout<Int32>.size)
             _ = getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &length)
-            guard soError == 0 else { return .failure("\(label): connect SO_ERROR=\(soError)") }
+            guard soError == 0 else { return fail("\(label): connect SO_ERROR=\(soError)") }
         }
 
         handedOff = true
