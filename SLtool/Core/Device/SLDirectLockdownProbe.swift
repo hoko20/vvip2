@@ -38,6 +38,15 @@ struct SLDirectLockdownRoute: Equatable, Sendable {
     var label: String { "\(interfaceName)[\(sourceIP)] → \(destination)" }
 }
 
+/// 49152（remoted / RSD）上游建连策略。
+/// 62078 走非回环双栈源（ldprobe 已验证）；49152 的 TLS 服务可能对源地址有更严格校验，
+/// 因此按「回环源优先、非回环源兜底」逐个实测，选中服务端真正愿意协商的一条。
+enum SLDirectLockdownUpstreamStrategy: String, CaseIterable, Sendable {
+    case loopbackIPv4 = "回环 IPv4(127.0.0.1)"
+    case loopbackDualStack = "双栈回环源(::ffff:127.0.0.1 + lo0)"
+    case nonLoopbackDualStack = "双栈非回环源(en0/bridge100 + lo0)"
+}
+
 enum SLDirectLockdownProbe {
     static let lockdownPort: UInt16 = 62078
     static let remotePairingPort: UInt16 = 49152
@@ -285,6 +294,206 @@ enum SLDirectLockdownProbe {
 
         handedOff = true
         return .success(fd)
+    }
+
+    // MARK: - 49152（remoted / RSD）上游策略探查
+
+    /// 按「回环源优先」实测 49152 上游，返回第一条服务端愿意协商 TLS 的策略。
+    /// 判据是发 ClientHello 后是否收到任意响应字节（ServerHello 或 TLS alert 都算源被接受），
+    /// 而不是只看 TCP 能否连上：remoted 可能 TCP 握手成功、收到首包后立刻 RST。
+    static func probeRemotePairing(route: SLDirectLockdownRoute) -> (strategy: SLDirectLockdownUpstreamStrategy?, attempts: [String]) {
+        let hello = minimalTLSClientHello()
+        var attempts: [String] = []
+        for strategy in SLDirectLockdownUpstreamStrategy.allCases {
+            switch openRemotePairingUpstream(route: route, strategy: strategy) {
+            case .failure(let reason):
+                attempts.append("49152[\(strategy.rawValue)] 建连失败：\(reason.message)")
+            case .success(let fd):
+                defer { _ = close(fd) }
+                guard sendAll(fd, data: hello, timeoutMs: ioTimeoutMs) else {
+                    attempts.append("49152[\(strategy.rawValue)] 发送探测帧失败 errno=\(errno)")
+                    continue
+                }
+                switch firstResponse(fd, timeoutMs: ioTimeoutMs) {
+                case .data(let count):
+                    attempts.append("49152[\(strategy.rawValue)] 收到 \(count) B 响应，源地址被 remoted 接受")
+                    return (strategy, attempts)
+                case .reset(let err):
+                    attempts.append("49152[\(strategy.rawValue)] 上行 \(hello.count) B 后被重置 errno=\(err)")
+                case .closed:
+                    attempts.append("49152[\(strategy.rawValue)] 上行 \(hello.count) B 后上游直接关闭")
+                case .timeout:
+                    attempts.append("49152[\(strategy.rawValue)] 等待响应超时")
+                }
+            }
+        }
+        return (nil, attempts)
+    }
+
+    /// 用指定策略打开 49152 上游连接。成功时调用方负责 `close(fd)`。
+    static func openRemotePairingUpstream(
+        route: SLDirectLockdownRoute,
+        strategy: SLDirectLockdownUpstreamStrategy
+    ) -> Result<Int32, SLDirectLockdownError> {
+        switch strategy {
+        case .loopbackIPv4:
+            return openDirectIPv4(host: "127.0.0.1", port: remotePairingPort)
+        case .loopbackDualStack:
+            return openDualStack(source: "::ffff:127.0.0.1", destination: "::ffff:127.0.0.1", port: remotePairingPort)
+        case .nonLoopbackDualStack:
+            return openUpstream(route: route, port: remotePairingPort)
+        }
+    }
+
+    private static func openDirectIPv4(host: String, port: UInt16) -> Result<Int32, SLDirectLockdownError> {
+        let label = "49152[\(SLDirectLockdownUpstreamStrategy.loopbackIPv4.rawValue)]"
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return fail("\(label): socket errno=\(errno)") }
+        var handedOff = false
+        defer { if !handedOff { _ = close(fd) } }
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        guard host.withCString({ inet_pton(AF_INET, $0, &addr.sin_addr) }) == 1 else {
+            return fail("\(label): 无效地址 \(host)")
+        }
+        if case .failure(let reason) = connectWithTimeout(fd, addr: addr, label: label) {
+            return .failure(reason)
+        }
+        handedOff = true
+        return .success(fd)
+    }
+
+    private static func openDualStack(source: String, destination: String, port: UInt16) -> Result<Int32, SLDirectLockdownError> {
+        let label = "49152[\(SLDirectLockdownUpstreamStrategy.loopbackDualStack.rawValue)]"
+        let fd = socket(AF_INET6, SOCK_STREAM, 0)
+        guard fd >= 0 else { return fail("\(label): socket errno=\(errno)") }
+        var handedOff = false
+        defer { if !handedOff { _ = close(fd) } }
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var v6only: Int32 = 0
+        _ = setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, socklen_t(MemoryLayout<Int32>.size))
+        var loIndex = if_nametoindex("lo0")
+        guard loIndex != 0 else { return fail("\(label): 找不到 lo0") }
+        guard setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &loIndex, socklen_t(MemoryLayout<UInt32>.size)) == 0 else {
+            return fail("\(label): IPV6_BOUND_IF errno=\(errno)")
+        }
+
+        var src = sockaddr_in6()
+        src.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        src.sin6_family = sa_family_t(AF_INET6)
+        guard source.withCString({ inet_pton(AF_INET6, $0, &src.sin6_addr) }) == 1 else {
+            return fail("\(label): 无效源地址 \(source)")
+        }
+        let bindRC = withUnsafePointer(to: &src) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            }
+        }
+        guard bindRC == 0 else { return fail("\(label): bind errno=\(errno)") }
+
+        var dst = sockaddr_in6()
+        dst.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        dst.sin6_family = sa_family_t(AF_INET6)
+        dst.sin6_port = port.bigEndian
+        guard destination.withCString({ inet_pton(AF_INET6, $0, &dst.sin6_addr) }) == 1 else {
+            return fail("\(label): 无效目的地址 \(destination)")
+        }
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        let rc = withUnsafePointer(to: &dst) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            }
+        }
+        if rc != 0 {
+            let err = errno
+            guard err == EINPROGRESS || err == EWOULDBLOCK else { return fail("\(label): connect errno=\(err)") }
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            guard poll(&pfd, 1, connectTimeoutMs) > 0 else { return fail("\(label): connect 超时") }
+            var soError: Int32 = 0
+            var length = socklen_t(MemoryLayout<Int32>.size)
+            _ = getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &length)
+            guard soError == 0 else { return fail("\(label): connect SO_ERROR=\(soError)") }
+        }
+        handedOff = true
+        return .success(fd)
+    }
+
+    private static func connectWithTimeout(_ fd: Int32, addr: sockaddr_in, label: String) -> Result<Void, SLDirectLockdownError> {
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if rc == 0 { return .success(()) }
+        let err = errno
+        guard err == EINPROGRESS || err == EWOULDBLOCK else {
+            return .failure(SLDirectLockdownError(message: "\(label): connect errno=\(err)"))
+        }
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        guard poll(&pfd, 1, connectTimeoutMs) > 0 else {
+            return .failure(SLDirectLockdownError(message: "\(label): connect 超时"))
+        }
+        var soError: Int32 = 0
+        var length = socklen_t(MemoryLayout<Int32>.size)
+        _ = getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &length)
+        guard soError == 0 else {
+            return .failure(SLDirectLockdownError(message: "\(label): connect SO_ERROR=\(soError)"))
+        }
+        return .success(())
+    }
+
+    private enum FirstResponse {
+        case data(Int)
+        case reset(Int32)
+        case closed
+        case timeout
+    }
+
+    private static func firstResponse(_ fd: Int32, timeoutMs: Int32) -> FirstResponse {
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        let polled = poll(&pfd, 1, timeoutMs)
+        guard polled > 0 else { return .timeout }
+        guard pfd.revents & Int16(POLLIN) != 0 else {
+            return pfd.revents & Int16(POLLERR) != 0 ? .reset(errno) : .timeout
+        }
+        var chunk = [UInt8](repeating: 0, count: 256)
+        let received = chunk.withUnsafeMutableBytes { recv(fd, $0.baseAddress, $0.count, 0) }
+        if received > 0 { return .data(received) }
+        if received == 0 { return .closed }
+        return .reset(errno)
+    }
+
+    /// 最小合法 TLS 1.2 ClientHello（record + handshake），用于判断 remoted 是否接受源地址。
+    /// 不携带任何凭据；只关心服务端是否回数据（ServerHello / alert）还是直接 RST。
+    private static func minimalTLSClientHello() -> Data {
+        var random = [UInt8](repeating: 0, count: 32)
+        for i in 0..<random.count { random[i] = UInt8((i * 37 + 11) & 0xFF) }
+        var body: [UInt8] = [0x03, 0x03] // ClientHello version TLS 1.2
+        body.append(contentsOf: random)
+        body.append(0x00) // session_id length
+        body.append(contentsOf: [0x00, 0x06]) // cipher suites length
+        body.append(contentsOf: [0x13, 0x01, 0x13, 0x02, 0x13, 0x03])
+        body.append(0x01) // compression methods length
+        body.append(0x00) // null compression
+        body.append(contentsOf: [0x00, 0x00]) // extensions length
+        var handshake: [UInt8] = [0x01]
+        let hLen = body.count
+        handshake.append(contentsOf: [UInt8((hLen >> 16) & 0xFF), UInt8((hLen >> 8) & 0xFF), UInt8(hLen & 0xFF)])
+        handshake.append(contentsOf: body)
+        var record: [UInt8] = [0x16, 0x03, 0x01]
+        let rLen = handshake.count
+        record.append(contentsOf: [UInt8((rLen >> 8) & 0xFF), UInt8(rLen & 0xFF)])
+        record.append(contentsOf: handshake)
+        return Data(record)
     }
 
     private static func probeOnce(route: SLDirectLockdownRoute) -> (ok: Bool, log: String) {

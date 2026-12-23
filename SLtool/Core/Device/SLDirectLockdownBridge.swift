@@ -20,6 +20,8 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
         /// 对应本机 49152（remoted / remote pairing）
         let remotePairingPort: UInt16
         let route: SLDirectLockdownRoute
+        /// 49152 上游实测可用的建连策略
+        let rpStrategy: SLDirectLockdownUpstreamStrategy
     }
 
     static let shared = SLDirectLockdownBridge()
@@ -29,6 +31,8 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
     /// 避免跨线程 close 同一个 fd 造成双重关闭或 fd 复用竞态。
     private var generation: UInt64 = 0
     private var info: Info?
+    /// 最近一次 49152（remoted）拒绝原因，供上层给出准确提示，不误导成「没开 LocalDevVPN」。
+    private var lastRSDFailure: String?
 
     private init() {}
 
@@ -36,6 +40,12 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return info
+    }
+
+    var rsdFailureReason: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return lastRSDFailure
     }
 
     /// 启动（或复用）转发桥。任何一步失败都返回 nil，由调用方回退 LocalDevVPN。
@@ -124,16 +134,28 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
             lock.unlock()
             return existing
         }
+        lock.unlock()
 
-        // 先验证 49152（remoted）上游也能用同一套双栈 socket 打通：
-        // 远程配对是 core.start 的必经一步，若 49152 不通，起桥只会白等握手超时。
-        switch SLDirectLockdownProbe.openUpstream(route: route, port: SLDirectLockdownProbe.remotePairingPort) {
-        case .failure(let reason):
+        // 49152（remoted / RSD）的 TLS 服务可能对源地址有更严格校验：
+        // 仅做 TCP 连通不够，必须实测 ClientHello 后是否收到响应，否则会
+        // 反复「上行 188 B → 下行 0 B → errno=54」并白等十余秒握手超时。
+        let rsd = SLDirectLockdownProbe.probeRemotePairing(route: route)
+        for line in rsd.attempts {
+            LogStore.shared.info("免回环桥 49152 预检：\(line)")
+        }
+        guard let rpStrategy = rsd.strategy else {
+            let reason = "49152（remoted）拒绝免回环源地址（TLS 探测帧发出后被重置或超时）"
+            lock.lock()
+            lastRSDFailure = reason
             lock.unlock()
-            LogStore.shared.warn("免回环桥 49152 上游不可达，回退 LocalDevVPN：\(reason)")
+            LogStore.shared.warn("免回环桥不可用：\(reason)，请打开 LocalDevVPN 兜底")
             return nil
-        case .success(let probeFD):
-            _ = close(probeFD)
+        }
+        lock.lock()
+        lastRSDFailure = nil
+        if let existing = info {
+            lock.unlock()
+            return existing
         }
 
         guard let lockdownListener = makeListener() else {
@@ -152,21 +174,23 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
             host: "127.0.0.1",
             lockdownPort: lockdownListener.port,
             remotePairingPort: rpListener.port,
-            route: route
+            route: route,
+            rpStrategy: rpStrategy
         )
         info = created
         lock.unlock()
 
         LogStore.shared.info(
             "免回环桥已启动：lockdown 127.0.0.1:\(created.lockdownPort) → 62078，"
-            + "remoted 127.0.0.1:\(created.remotePairingPort) → 49152（\(route.label)）"
+            + "remoted 127.0.0.1:\(created.remotePairingPort) → 49152[\(rpStrategy.rawValue)]（\(route.label)）"
         )
         DispatchQueue.global(qos: .utility).async { [weak self] in
             self?.acceptLoop(
                 listenFD: lockdownListener.fd,
                 generation: gen,
                 route: route,
-                upstreamPort: SLDirectLockdownProbe.lockdownPort
+                upstreamPort: SLDirectLockdownProbe.lockdownPort,
+                rpStrategy: rpStrategy
             )
         }
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -174,13 +198,14 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
                 listenFD: rpListener.fd,
                 generation: gen,
                 route: route,
-                upstreamPort: SLDirectLockdownProbe.remotePairingPort
+                upstreamPort: SLDirectLockdownProbe.remotePairingPort,
+                rpStrategy: rpStrategy
             )
         }
         return created
     }
 
-    private func acceptLoop(listenFD: Int32, generation: UInt64, route: SLDirectLockdownRoute, upstreamPort: UInt16) {
+    private func acceptLoop(listenFD: Int32, generation: UInt64, route: SLDirectLockdownRoute, upstreamPort: UInt16, rpStrategy: SLDirectLockdownUpstreamStrategy) {
         defer { _ = close(listenFD) }
         while isCurrent(generation) {
             var pfd = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
@@ -202,15 +227,30 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
             _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
             DispatchQueue.global(qos: .utility).async { [weak self] in
-                self?.serve(clientFD: clientFD, route: route, upstreamPort: upstreamPort, generation: generation)
+                self?.serve(
+                    clientFD: clientFD,
+                    route: route,
+                    upstreamPort: upstreamPort,
+                    rpStrategy: rpStrategy,
+                    generation: generation
+                )
             }
         }
     }
 
-    private func serve(clientFD: Int32, route: SLDirectLockdownRoute, upstreamPort: UInt16, generation: UInt64) {
+    private func serve(
+        clientFD: Int32,
+        route: SLDirectLockdownRoute,
+        upstreamPort: UInt16,
+        rpStrategy: SLDirectLockdownUpstreamStrategy,
+        generation: UInt64
+    ) {
         defer { _ = close(clientFD) }
         guard isCurrent(generation) else { return }
-        switch SLDirectLockdownProbe.openUpstream(route: route, port: upstreamPort) {
+        let upstream: Result<Int32, SLDirectLockdownError> = upstreamPort == SLDirectLockdownProbe.remotePairingPort
+            ? SLDirectLockdownProbe.openRemotePairingUpstream(route: route, strategy: rpStrategy)
+            : SLDirectLockdownProbe.openUpstream(route: route, port: upstreamPort)
+        switch upstream {
         case .failure(let reason):
             LogStore.shared.warn("免回环桥上游连接失败（端口 \(upstreamPort)）：\(reason)")
         case .success(let upstreamFD):
@@ -218,8 +258,9 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
             let startedAt = Date()
             let stats = relay(clientFD: clientFD, upstreamFD: upstreamFD, generation: generation)
             let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
+            let suffix = upstreamPort == SLDirectLockdownProbe.remotePairingPort ? "[\(rpStrategy.rawValue)]" : ""
             LogStore.shared.info(
-                "免回环桥会话结束：端口 \(upstreamPort)，上行 \(stats.up) B / 下行 \(stats.down) B，"
+                "免回环桥会话结束：端口 \(upstreamPort)\(suffix)，上行 \(stats.up) B / 下行 \(stats.down) B，"
                 + "先关闭=\(stats.closer)，耗时 \(elapsed) 秒（\(route.label)）"
             )
         }

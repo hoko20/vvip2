@@ -188,7 +188,9 @@ final class DeviceService: ObservableObject {
             // 连接前先做毫秒级通道预检：没有隧道/桥端口不通时立刻给出明确原因，
             // 不进入 bind / core.start + waitUntilReady 的长重试。
             if settings.useDirectLockdown && bridge == nil {
-                throw SLToolError.deviceUnavailable("免回环直连当前不可用（无可用非回环接口，或 62078/49152 上游不可达）· 请打开 LocalDevVPN 后切换「使用本机隧道」，详情见运行日志")
+                let reason = SLDirectLockdownBridge.shared.rsdFailureReason
+                    ?? "无可用非回环接口，或 62078 上游不可达"
+                throw SLToolError.deviceUnavailable("免回环直连当前不可用：\(reason) · 请打开 LocalDevVPN 后切换「使用本机隧道」，详情见运行日志「免回环桥」")
             }
             try preflight(bridge: bridge, settings: settings)
             await bind(settings: settings, directBridge: bridge)
