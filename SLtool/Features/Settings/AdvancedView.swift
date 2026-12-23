@@ -61,7 +61,7 @@ struct AdvancedView: View {
     private var tunnelCard: some View {
         SLCard {
             VStack(alignment: .leading, spacing: 14) {
-                Toggle(isOn: binding(\.useLocalVPN)) {
+                Toggle(isOn: localVPNBinding) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("使用本机隧道")
                             .font(.system(size: 14, weight: .semibold))
@@ -72,7 +72,7 @@ struct AdvancedView: View {
                 }
                 .tint(SLTheme.accent)
 
-                Toggle(isOn: binding(\.useDirectLockdown)) {
+                Toggle(isOn: directLockdownBinding) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("优先免回环直连（Wi-Fi / 热点）")
                             .font(.system(size: 14, weight: .semibold))
@@ -83,7 +83,7 @@ struct AdvancedView: View {
                 }
                 .tint(SLTheme.accent)
 
-                Toggle(isOn: binding(\.enableEMP)) {
+                Toggle(isOn: empBinding) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("启用 EMProxy（高级）")
                             .font(.system(size: 14, weight: .semibold))
@@ -334,6 +334,47 @@ struct AdvancedView: View {
                 set: { model.settings[keyPath: keyPath] = $0
                        model.saveSettings()
                        DeviceService.shared.reset() })
+    }
+
+    /// 三种设备连接通道互斥，打开其中任意一个时自动关闭另外两个，
+    /// 避免「免回环直连 + LocalDevVPN / EMProxy」同时勾选造成端口与隧道冲突。
+    private var directLockdownBinding: Binding<Bool> {
+        Binding(get: { model.settings.useDirectLockdown },
+                set: { enabled in
+                    model.settings.useDirectLockdown = enabled
+                    if enabled {
+                        model.settings.useLocalVPN = false
+                        model.settings.enableEMP = false
+                    }
+                    model.saveSettings()
+                    DeviceService.shared.reset()
+                })
+    }
+
+    private var localVPNBinding: Binding<Bool> {
+        Binding(get: { model.settings.useLocalVPN },
+                set: { enabled in
+                    model.settings.useLocalVPN = enabled
+                    if enabled {
+                        model.settings.useDirectLockdown = false
+                        model.settings.enableEMP = false
+                    }
+                    model.saveSettings()
+                    DeviceService.shared.reset()
+                })
+    }
+
+    private var empBinding: Binding<Bool> {
+        Binding(get: { model.settings.enableEMP },
+                set: { enabled in
+                    model.settings.enableEMP = enabled
+                    if enabled {
+                        model.settings.useDirectLockdown = false
+                        model.settings.useLocalVPN = false
+                    }
+                    model.saveSettings()
+                    DeviceService.shared.reset()
+                })
     }
 
     private func field(label: String, text: Binding<String>, placeholder: String) -> some View {

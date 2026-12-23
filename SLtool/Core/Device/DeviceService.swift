@@ -87,6 +87,8 @@ final class TunnelConfig: @unchecked Sendable {
     var useLocalVPN = true
     /// 免回环本机转发桥端口；非 nil 时连接模式临时切到 .remoteServer(127.0.0.1)
     var directBridgePort: UInt16?
+    /// 转发到 49152（remoted / 远程配对）的本机桥端口
+    var directBridgeRPPort: UInt16?
 }
 
 /// 设备通道：启动 minimuxer、挂载 DDI、安装/卸载应用。
@@ -160,7 +162,7 @@ final class DeviceService: ObservableObject {
         if settings.useDirectLockdown {
             bridge = await SLDirectLockdownBridge.shared.startIfAvailable(forceRefresh: true)
             if bridge == nil {
-                LogStore.shared.warn("免回环直连当前不可用，使用 LocalDevVPN 隧道")
+                LogStore.shared.warn("免回环直连当前不可用，请打开「使用本机隧道」后重试")
             }
         } else {
             SLDirectLockdownBridge.shared.stop()
@@ -169,7 +171,8 @@ final class DeviceService: ObservableObject {
 
         // 桥端口或开关发生变化时，已建立的 minimuxer 通道必须重建；
         // 否则直接复用 .ready，避免每次刷新都重走 DDI 挂载。
-        if config.directBridgePort != bridge?.port {
+        if config.directBridgePort != bridge?.lockdownPort
+            || config.directBridgeRPPort != bridge?.remotePairingPort {
             didStart = false
             state = .idle
             self.udid = nil
@@ -185,10 +188,11 @@ final class DeviceService: ObservableObject {
                 return try await startCoreAndWait(pairing: pairing, settings: settings)
             } catch {
                 guard bridge != nil else { throw error }
-                // 桥能起来但完整握手失败（配对/DDI 等）：自动回退原隧道，不让用户卡住
+                // 桥能起来但完整握手失败（配对/DDI 等）：临时切到 LocalDevVPN 回退，
+                // 即使开关互斥把「使用本机隧道」关掉了也能兜住，不让用户卡住。
                 LogStore.shared.warn("免回环通道连接失败，自动回退 LocalDevVPN：\(error.localizedDescription)")
                 SLDirectLockdownBridge.shared.stop()
-                await bind(settings: settings, directBridge: nil)
+                await bind(settings: settings, directBridge: nil, forceLocalVPN: true)
                 didStart = false
                 state = .connecting
                 try? await Minimuxer.shared.core.stop()
@@ -452,6 +456,11 @@ final class DeviceService: ObservableObject {
                 lastError = "设备无响应"
             case .failure(let error):
                 lastError = describe(error)
+                // 无桥、无 endpoint（LocalDevVPN 没连上）时没必要空等 6 轮 × 2 秒，
+                // 留一轮给网络监听更新 endpoint 后立即给出明确提示。
+                if attempt >= 1, config.directBridgePort == nil, case .noDevice = error {
+                    throw SLToolError.deviceUnavailable("找不到设备地址 · 请打开「使用本机隧道」并确认 LocalDevVPN 已连接")
+                }
             }
             if attempt < 5 {
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
@@ -460,27 +469,35 @@ final class DeviceService: ObservableObject {
         throw SLToolError.deviceUnavailable(lastError)
     }
 
-    /// 桥关闭后必须把 gateway 的 lockdown/unknown 端口恢复为系统默认，
+    /// 桥关闭后必须把 gateway 的 lockdown/unknown/rppairing 端口恢复为系统默认，
     /// 否则下一次 LocalDevVPN 连接会继续去连已关闭的桥端口。
     private func restoreDefaultGatewayPorts() {
         config.directBridgePort = nil
+        config.directBridgeRPPort = nil
         Minimuxer.shared.gateway.setPort(MinimuxerConstants.lockdowndPort, for: .lockdown)
         Minimuxer.shared.gateway.setPort(MinimuxerConstants.remotePairingPort, for: .unknown)
+        Minimuxer.shared.gateway.setPort(MinimuxerConstants.remotePairingPort, for: .rppairing)
     }
 
-    private func bind(settings: Settings, directBridge: SLDirectLockdownBridge.Info?) async {
-        config.useLocalVPN = settings.useLocalVPN
+    private func bind(
+        settings: Settings,
+        directBridge: SLDirectLockdownBridge.Info?,
+        forceLocalVPN: Bool = false
+    ) async {
+        config.useLocalVPN = forceLocalVPN || settings.useLocalVPN
         config.overrideTunnelPeerIp = settings.overrideTunnelPeerIP
         config.remoteServerIp = settings.remoteServerIP
-        config.directBridgePort = directBridge?.port
 
         if let bridge = directBridge {
             // 复用 minimuxer 既有的 .remoteServer 模式：endpoint 指向 127.0.0.1，
-            // 端口指向本机桥，IdeviceGateway 则通过 getPort(for: .lockdown) 取到桥端口。
-            // .unknown 同时设置，保证 pairing 加载前 tcpProbe 也探桥端口。
+            // 两个本机高位端口分别转发到 62078（lockdown）与 49152（remoted）。
+            // 远程配对是 core.start 的必经一步，漏掉 49152 会直接 ConnectionReset。
             config.remoteServerIp = bridge.host
-            Minimuxer.shared.gateway.setPort(bridge.port, for: .lockdown)
-            Minimuxer.shared.gateway.setPort(bridge.port, for: .unknown)
+            config.directBridgePort = bridge.lockdownPort
+            config.directBridgeRPPort = bridge.remotePairingPort
+            Minimuxer.shared.gateway.setPort(bridge.lockdownPort, for: .lockdown)
+            Minimuxer.shared.gateway.setPort(bridge.lockdownPort, for: .unknown)
+            Minimuxer.shared.gateway.setPort(bridge.remotePairingPort, for: .rppairing)
         } else {
             restoreDefaultGatewayPorts()
         }
@@ -499,12 +516,14 @@ final class DeviceService: ObservableObject {
                 config.directBridgePort == nil && config.useLocalVPN ? .localVPN : .remoteServer
             },
             resolveServicePort: { [config] servicePort in
-                // 只在桥模式下改 lockdown/unknown 端口；绝不动 .rppairing 端口，
-                // 否则会把 minimuxer 的远程配对端口误改成桥端口。
-                if let port = config.directBridgePort, servicePort.protocolType != .rppairing {
-                    return ServicePort(protocolType: servicePort.protocolType, port: port)
+                guard let lockdownPort = config.directBridgePort else { return servicePort }
+                if servicePort.protocolType == .rppairing {
+                    return ServicePort(
+                        protocolType: .rppairing,
+                        port: config.directBridgeRPPort ?? MinimuxerConstants.remotePairingPort
+                    )
                 }
-                return servicePort
+                return ServicePort(protocolType: servicePort.protocolType, port: lockdownPort)
             }
         )
         await Minimuxer.shared.core.bindConnectionConfig(binding)

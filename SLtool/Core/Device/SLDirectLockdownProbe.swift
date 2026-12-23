@@ -40,6 +40,7 @@ struct SLDirectLockdownRoute: Equatable, Sendable {
 
 enum SLDirectLockdownProbe {
     static let lockdownPort: UInt16 = 62078
+    static let remotePairingPort: UInt16 = 49152
     private static let connectTimeoutMs: Int32 = 600
     private static let ioTimeoutMs: Int32 = 900
     private static let maxFrameBytes = 1_048_576
@@ -165,12 +166,15 @@ enum SLDirectLockdownProbe {
         .failure(SLDirectLockdownError(message: message))
     }
 
-    /// 建立一条到本机 lockdownd 的非回环双栈连接。成功时调用方负责 `close(fd)`。
-    /// 探测和转发桥共用同一套 socket 选项与 bind/connect 规则，避免两处行为漂移。
-    static func openUpstream(route: SLDirectLockdownRoute) -> Result<Int32, SLDirectLockdownError> {
+    /// 建立一条到本机指定服务端口的非回环双栈连接。成功时调用方负责 `close(fd)`。
+    /// 探测（62078）和转发桥（62078 / 49152）共用同一套 socket 选项与 bind/connect 规则，避免行为漂移。
+    static func openUpstream(
+        route: SLDirectLockdownRoute,
+        port: UInt16 = SLDirectLockdownProbe.lockdownPort
+    ) -> Result<Int32, SLDirectLockdownError> {
         let destination = route.destination
         let bindIPv4 = route.sourceIP
-        let label = route.label
+        let label = "\(route.label):\(port)"
         let fd = socket(AF_INET6, SOCK_STREAM, 0)
         guard fd >= 0 else { return fail("\(label): socket errno=\(errno)") }
         var handedOff = false
@@ -204,7 +208,7 @@ enum SLDirectLockdownProbe {
         var target = sockaddr_in6()
         target.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
         target.sin6_family = sa_family_t(AF_INET6)
-        target.sin6_port = lockdownPort.bigEndian
+        target.sin6_port = port.bigEndian
         guard destination.withCString({ inet_pton(AF_INET6, $0, &target.sin6_addr) }) == 1 else {
             return fail("\(label): 无效目的地址 \(destination)")
         }
