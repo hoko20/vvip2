@@ -426,9 +426,10 @@ enum SLDirectLockdownProbe {
     }
 
     private static func connectWithTimeout(_ fd: Int32, addr: sockaddr_in, label: String) -> Result<Void, SLDirectLockdownError> {
+        var address = addr
         let flags = fcntl(fd, F_GETFL, 0)
         _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
-        let rc = withUnsafePointer(to: &addr) { ptr in
+        let rc = withUnsafePointer(to: &address) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
