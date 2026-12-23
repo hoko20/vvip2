@@ -66,16 +66,22 @@ struct InstalledApp: Codable, Identifiable, Hashable {
 
     var deactivated: Bool { isDeactivated == true }
 
-    /// 剩余天数，向上取整。
+    /// 剩余天数（按公历自然日差，与界面显示的「到期 MM-dd HH:mm」自洽）。
     ///
-    /// 原来用 `dateComponents([.day])` 是向下截断：刚签完 profile 到期时间是
-    /// 「现在 + 7 天」，但取整时那零点几小时被丢掉，界面上直接显示 6 天；
-    /// 过几个小时再掉一天变成 5 天，用户会以为续签没成功。
-    /// 按「还剩多少个 24 小时」向上取整，刚签完就是 7。
+    /// 之前用 `ceil(seconds / 86400)`：只要离到期还剩一点点不足 24 小时也会进位，
+    /// 例如 12-23 15:15 看 12-29 15:38 的到期时间，实际只剩 6 天零 23 分钟，
+    /// 却显示「剩余 7 天」，和日期对不上。
+    /// 改为比较当天与到期日的自然日起点：12-22 签（到期 12-29）显示 7 天，
+    /// 12-23 看同一张描述文件显示 6 天；刚签完也不会因几毫秒误差立刻掉一天。
+    /// 公历 + 当前时区与 `MyAppsView.expiryFormatter` 保持一致，避免佛历/和历偏差。
     var daysLeft: Int {
         let seconds = expiresAt.timeIntervalSinceNow
         guard seconds > 0 else { return 0 }
-        return Int(ceil(seconds / 86_400))
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .current
+        let today = calendar.startOfDay(for: Date())
+        let expiryDay = calendar.startOfDay(for: expiresAt)
+        return max(0, calendar.dateComponents([.day], from: today, to: expiryDay).day ?? 0)
     }
 
     /// 剩余小时数（向上取整）。

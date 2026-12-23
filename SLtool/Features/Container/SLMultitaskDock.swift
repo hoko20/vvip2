@@ -622,8 +622,13 @@ struct SLMultitaskDockView: View {
                 Image(systemName: dock.isCollapsed ? "chevron.up" : "chevron.down")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 34, height: 30)
-                    .background(Color.white.opacity(0.16), in: RoundedRectangle(cornerRadius: 8))
+                    .frame(width: dock.isCollapsed ? 30 : 34, height: 30)
+                    // 收缩态没有大面板，给箭头一个轻量的小胶囊保证在浅色页面上可见；
+                    // 展开态回到面板内的淡白按钮底。
+                    .background(
+                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            .fill(dock.isCollapsed ? Color.black.opacity(0.42) : Color.white.opacity(0.16))
+                    )
             }
             .buttonStyle(.plain)
             .accessibilityLabel(dock.isCollapsed ? "展开快捷栏" : "收缩快捷栏")
@@ -729,17 +734,17 @@ struct SLMultitaskDockView: View {
             // 让整个矩形都是拖拽命中区：SwiftUI 默认只有实际内容（图标/文字/按钮）
             // 接收手势，图标之间的空白不响应，表现就是「只有拖图标中间才动」。
             .contentShape(Rectangle())
-        // 深色实底：ultraThinMaterial 在白底页面上几乎透明，
-        // 白色图标/按钮会“消失”，看起来就像快捷栏没显示。
-        // 0.62 比原来的 0.72 稍淡，白底上仍有足够对比度。
+        // 深色面板只在展开态出现：收缩态只留一个轻量箭头胶囊，
+        // 避免在浅色页面中央挂一大块突兀的深色圆角矩形。
+        // 用透明度渐变而非条件移除，保证展开/收缩动画连续不闪。
         .background(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Color.black.opacity(0.62))
-                .shadow(color: .black.opacity(0.30), radius: 12, x: 0, y: 4)
+                .fill(Color.black.opacity(dock.isCollapsed ? 0 : 0.62))
+                .shadow(color: .black.opacity(dock.isCollapsed ? 0 : 0.30), radius: 12, x: 0, y: 4)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(Color.white.opacity(0.18), lineWidth: 0.8)
+                .stroke(Color.white.opacity(dock.isCollapsed ? 0 : 0.18), lineWidth: 0.8)
         )
         // 折叠状态变化由 toggleCollapse() 内部统一 layout，避免重复触发。
     }

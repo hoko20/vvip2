@@ -1,0 +1,299 @@
+import Darwin
+import Foundation
+import UIKit
+
+/// 免回环直连能力探测（只读、无副作用）。
+///
+/// 背景：iOS 26.4+ 起，沙盒 App 在具备「本地可送达、非回环、非点对点 IPv4 接口」
+/// 时，可以通过双栈 socket + `IPV6_BOUND_IF = lo0` + 绑定非回环源地址，
+/// 直接访问本机 `lockdownd`（TCP 62078），无需打开 LocalDevVPN 回环隧道。
+///
+/// 本模块只发一次未认证的 `QueryType` 请求确认通道是否可达：
+/// - 不携带任何配对记录、凭据或令牌；
+/// - 不修改路由、接口、系统设置或现有设备连接通道；
+/// - 不授予任何特权服务，仅用于判断当前设备是否值得接入免回环方案。
+struct SLDirectLockdownProbeResult: Sendable {
+    let reachable: Bool
+    let interfaceName: String?
+    let sourceIP: String?
+    let destination: String?
+    let iosVersion: String
+    let detail: String
+    let attempts: [String]
+}
+
+enum SLDirectLockdownProbe {
+    private static let lockdownPort: UInt16 = 62078
+    private static let connectTimeoutMs: Int32 = 600
+    private static let ioTimeoutMs: Int32 = 900
+    private static let maxFrameBytes = 1_048_576
+
+    /// 在后台线程跑阻塞式 socket 探测，不会卡住 UI。
+    static func run() async -> SLDirectLockdownProbeResult {
+        let iosVersion = await MainActor.run { UIDevice.current.systemVersion }
+        return await Task.detached(priority: .utility) {
+            perform(iosVersion: iosVersion)
+        }.value
+    }
+
+    private static func perform(iosVersion: String) -> SLDirectLockdownProbeResult {
+        let interfaces = nonLoopbackIPv4Interfaces()
+        var attempts: [String] = []
+
+        guard !interfaces.isEmpty else {
+            return SLDirectLockdownProbeResult(
+                reachable: false,
+                interfaceName: nil,
+                sourceIP: nil,
+                destination: nil,
+                iosVersion: iosVersion,
+                detail: "没有可用的非回环 IPv4 接口（连上 Wi-Fi 或开启个人热点后可再试）",
+                attempts: []
+            )
+        }
+
+        // 每个候选接口试两种目标（::ffff:<接口IP> 与 ::ffff:0.0.0.0），均绑定非回环源地址。
+        // 与 ldprobe 对非点对点 IPv4 接口的验证组合一致，最多 4 次短超时探测。
+        for iface in interfaces.prefix(2) {
+            let combinations: [(destination: String, bindSource: String?)] = [
+                ("::ffff:\(iface.ip)", iface.ip),
+                ("::ffff:0.0.0.0", iface.ip)
+            ]
+            for combo in combinations {
+                let outcome = probeOnce(
+                    destination: combo.destination,
+                    bindIPv4: combo.bindSource,
+                    label: "\(iface.name)[\(iface.ip)] → \(combo.destination)"
+                )
+                attempts.append(outcome.log)
+                if outcome.ok {
+                    return SLDirectLockdownProbeResult(
+                        reachable: true,
+                        interfaceName: iface.name,
+                        sourceIP: iface.ip,
+                        destination: combo.destination,
+                        iosVersion: iosVersion,
+                        detail: "当前设备支持免回环直连（接口 \(iface.name)，源 \(iface.ip)）",
+                        attempts: attempts
+                    )
+                }
+            }
+        }
+
+        return SLDirectLockdownProbeResult(
+            reachable: false,
+            interfaceName: nil,
+            sourceIP: nil,
+            destination: nil,
+            iosVersion: iosVersion,
+            detail: "当前设备不支持免回环直连，请继续使用 LocalDevVPN",
+            attempts: attempts
+        )
+    }
+
+    // MARK: - 接口枚举
+
+    private struct IPv4Candidate {
+        let name: String
+        let ip: String
+        let flags: UInt32
+        let priority: Int
+    }
+
+    private static func nonLoopbackIPv4Interfaces() -> [IPv4Candidate] {
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&ifap) == 0, let first = ifap else { return [] }
+        defer { freeifaddrs(ifap) }
+
+        var result: [IPv4Candidate] = []
+        var cursor: UnsafeMutablePointer<ifaddrs>? = first
+        while let pointer = cursor {
+            let entry = pointer.pointee
+            defer { cursor = entry.ifa_next }
+            guard let addr = entry.ifa_addr,
+                  addr.pointee.sa_family == sa_family_t(AF_INET),
+                  Int(addr.pointee.sa_len) >= MemoryLayout<sockaddr_in>.size else { continue }
+
+            let flags = entry.ifa_flags
+            let isLoopback = flags & UInt32(IFF_LOOPBACK) != 0
+            let isPointToPoint = flags & UInt32(IFF_POINTOPOINT) != 0
+            let name = String(cString: entry.ifa_name)
+            let isTunnel = name.hasPrefix("utun") || name.hasPrefix("ipsec")
+            guard !isLoopback, !isPointToPoint, !isTunnel else { continue }
+
+            var sin = addr.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+            var text = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            guard inet_ntop(AF_INET, &sin.sin_addr, &text, socklen_t(text.count)) != nil else { continue }
+            let ip = String(cString: text)
+            guard !ip.hasPrefix("127.") else { continue }
+
+            // en0（Wi-Fi）优先，bridge100（个人热点桥）次之，其余接口最后。
+            let priority: Int
+            if name == "en0" { priority = 0 }
+            else if name.hasPrefix("bridge") { priority = 1 }
+            else { priority = 2 }
+            result.append(IPv4Candidate(name: name, ip: ip, flags: flags, priority: priority))
+        }
+
+        return result.sorted {
+            if $0.priority != $1.priority { return $0.priority < $1.priority }
+            let aUp = $0.flags & UInt32(IFF_UP) != 0 ? 0 : 1
+            let bUp = $1.flags & UInt32(IFF_UP) != 0 ? 0 : 1
+            if aUp != bUp { return aUp < bUp }
+            return $0.name < $1.name
+        }
+    }
+
+    // MARK: - 单次探测
+
+    private static func probeOnce(
+        destination: String,
+        bindIPv4: String?,
+        label: String
+    ) -> (ok: Bool, log: String) {
+        let fd = socket(AF_INET6, SOCK_STREAM, 0)
+        guard fd >= 0 else { return (false, "\(label): socket errno=\(errno)") }
+        defer { close(fd) }
+
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        // 双栈 socket：目的地址是 IPv4-mapped IPv6，才能走 lo0 出口绕过沙盒的 62078 规则。
+        var v6only: Int32 = 0
+        _ = setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, socklen_t(MemoryLayout<Int32>.size))
+
+        var loIndex = if_nametoindex("lo0")
+        guard loIndex != 0 else { return (false, "\(label): 找不到 lo0") }
+        let boundIf = setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &loIndex, socklen_t(MemoryLayout<UInt32>.size))
+        guard boundIf == 0 else { return (false, "\(label): IPV6_BOUND_IF errno=\(errno)") }
+
+        if let bindIPv4 {
+            var source = sockaddr_in6()
+            source.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            source.sin6_family = sa_family_t(AF_INET6)
+            let mapped = "::ffff:\(bindIPv4)"
+            guard mapped.withCString({ inet_pton(AF_INET6, $0, &source.sin6_addr) }) == 1 else {
+                return (false, "\(label): 无效源地址 \(mapped)")
+            }
+            let rc = withUnsafePointer(to: &source) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+                }
+            }
+            guard rc == 0 else { return (false, "\(label): bind errno=\(errno)") }
+        }
+
+        var target = sockaddr_in6()
+        target.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        target.sin6_family = sa_family_t(AF_INET6)
+        target.sin6_port = lockdownPort.bigEndian
+        guard destination.withCString({ inet_pton(AF_INET6, $0, &target.sin6_addr) }) == 1 else {
+            return (false, "\(label): 无效目的地址 \(destination)")
+        }
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        let connectRC = withUnsafePointer(to: &target) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            }
+        }
+        if connectRC != 0 {
+            let err = errno
+            guard err == EINPROGRESS || err == EWOULDBLOCK else {
+                return (false, "\(label): connect errno=\(err)")
+            }
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            let polled = poll(&pfd, 1, connectTimeoutMs)
+            guard polled > 0 else { return (false, "\(label): connect 超时") }
+            var soError: Int32 = 0
+            var length = socklen_t(MemoryLayout<Int32>.size)
+            _ = getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &length)
+            guard soError == 0 else { return (false, "\(label): connect SO_ERROR=\(soError)") }
+        }
+
+        guard sendAll(fd, data: queryTypeFrame(), timeoutMs: ioTimeoutMs) else {
+            return (false, "\(label): 发送 QueryType 失败 errno=\(errno)")
+        }
+        guard let response = readFrame(fd, timeoutMs: ioTimeoutMs) else {
+            return (false, "\(label): 未收到 lockdownd 响应")
+        }
+        guard response.range(of: Data("com.apple.mobile.lockdown".utf8)) != nil else {
+            return (false, "\(label): 响应不是 lockdown 服务")
+        }
+        return (true, "\(label): 命中 com.apple.mobile.lockdown")
+    }
+
+    /// 4 字节大端长度 + plist 的 lockdown 帧。
+    private static func queryTypeFrame() -> Data {
+        let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+            + "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+            + "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">"
+            + "<plist version=\"1.0\"><dict><key>Request</key><string>QueryType</string></dict></plist>"
+        let body = Data(xml.utf8)
+        var length = UInt32(body.count).bigEndian
+        var frame = Data()
+        withUnsafeBytes(of: &length) { frame.append(contentsOf: $0) }
+        frame.append(body)
+        return frame
+    }
+
+    private static func sendAll(_ fd: Int32, data: Data, timeoutMs: Int32) -> Bool {
+        let deadline = Date().timeIntervalSince1970 + Double(timeoutMs) / 1000.0
+        var sent = 0
+        while sent < data.count {
+            let remaining = deadline - Date().timeIntervalSince1970
+            guard remaining > 0 else { return false }
+            let waitMs = Int32(min(300, max(1, remaining * 1000)))
+            var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+            guard poll(&pfd, 1, waitMs) > 0 else { return false }
+            let written = data.dropFirst(sent).withUnsafeBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return send(fd, base, raw.count, 0)
+            }
+            if written > 0 {
+                sent += written
+            } else if written < 0 && (errno == EINTR || errno == EAGAIN) {
+                continue
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func readFrame(_ fd: Int32, timeoutMs: Int32) -> Data? {
+        let deadline = Date().timeIntervalSince1970 + Double(timeoutMs) / 1000.0
+        guard let header = readExact(fd, count: 4, deadline: deadline) else { return nil }
+        let payloadLength = header.withUnsafeBytes { raw -> UInt32 in
+            var value: UInt32 = 0
+            withUnsafeMutableBytes(of: &value) { memcpy($0.baseAddress, raw.baseAddress, MemoryLayout<UInt32>.size) }
+            return value.bigEndian
+        }
+        guard payloadLength > 0, payloadLength <= maxFrameBytes else { return nil }
+        return readExact(fd, count: Int(payloadLength), deadline: deadline)
+    }
+
+    private static func readExact(_ fd: Int32, count: Int, deadline: TimeInterval) -> Data? {
+        var buffer = Data()
+        buffer.reserveCapacity(count)
+        while buffer.count < count {
+            let remaining = deadline - Date().timeIntervalSince1970
+            guard remaining > 0 else { return nil }
+            let waitMs = Int32(min(300, max(1, remaining * 1000)))
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            guard poll(&pfd, 1, waitMs) > 0 else { return nil }
+            var chunk = [UInt8](repeating: 0, count: min(4096, count - buffer.count))
+            let received = chunk.withUnsafeMutableBytes { recv(fd, $0.baseAddress, $0.count, 0) }
+            if received > 0 {
+                buffer.append(contentsOf: chunk.prefix(received))
+            } else if received == 0 {
+                return nil
+            } else if errno == EINTR || errno == EAGAIN {
+                continue
+            } else {
+                return nil
+            }
+        }
+        return buffer
+    }
+}

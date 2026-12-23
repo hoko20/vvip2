@@ -8,6 +8,8 @@ struct AdvancedView: View {
     @State private var testing = false
     @State private var testResult: String?
     @State private var testOK = false
+    @State private var probingDirect = false
+    @State private var directProbeResult: SLDirectLockdownProbeResult?
 
     enum MirrorMode: String, CaseIterable, Identifiable {
         case github, ghproxy, ghfast, custom
@@ -90,6 +92,46 @@ struct AdvancedView: View {
                 Text("LocalDevVPN 一般为 10.7.0.1，已自动填好；只有换过隧道网段才需要改。开关与输入即时生效。")
                     .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
+
+                Divider()
+
+                // 只读能力探测：只发一次未认证的 QueryType，不改任何连接通道。
+                Button {
+                    guard !probingDirect else { return }
+                    probingDirect = true
+                    directProbeResult = nil
+                    Task {
+                        let result = await SLDirectLockdownProbe.run()
+                        directProbeResult = result
+                        probingDirect = false
+                        LogStore.shared.info("免回环直连探测：\(result.reachable ? "可用" : "不可用") · \(result.detail)")
+                        for line in result.attempts {
+                            LogStore.shared.info("  \(line)")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if probingDirect {
+                            ProgressView()
+                                .scaleEffect(0.7)
+                        }
+                        Image(systemName: "waveform.path.ecg")
+                        Text(probingDirect ? "检测中…" : "检测免回环直连（只读）")
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(SLTheme.accent)
+                }
+                .buttonStyle(.plain)
+                .disabled(probingDirect)
+
+                if let directProbeResult {
+                    Text(directProbeResult.detail)
+                        .font(.system(size: 11))
+                        .foregroundStyle(directProbeResult.reachable ? SLTheme.accent : Color.secondary)
+                    Text("iOS \(directProbeResult.iosVersion) · 仅检测能力，不改变当前连接通道")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                }
             }
         }
     }

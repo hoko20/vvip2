@@ -22,6 +22,12 @@ struct SLDramaListView: View {
 
     private var settings: StoreSettings { settingsStore.settings }
 
+    /// 封面优先取内存缓存：从详情页返回或视图重建导致 `coverImages` 重置时，
+    /// 已加载过的封面能立刻显示，不再先闪占位图、等异步任务回填。
+    private func cover(for item: SLDramaItem) -> UIImage? {
+        coverImages[item.id] ?? SLDramaCoverCache.cached(id: item.id)
+    }
+
     private var filtered: [SLDramaItem] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return items }
@@ -142,7 +148,7 @@ struct SLDramaListView: View {
     private func dramaCard(_ item: SLDramaItem) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             ZStack(alignment: .topLeading) {
-                if let image = coverImages[item.id] {
+                if let image = cover(for: item) {
                     Image(uiImage: image)
                         .resizable()
                         .scaledToFill()
@@ -208,7 +214,7 @@ struct SLDramaListView: View {
         .shadow(color: theme.isDark ? Color.black.opacity(0.28) : Color.black.opacity(0.06),
                 radius: 8, x: 0, y: 4)
         .task {
-            guard coverImages[item.id] == nil,
+            guard cover(for: item) == nil,
                   let url = settings.dramaCoverURL(item.cover) else { return }
             let img = await SLDramaCoverCache.load(id: item.id, from: url)
             if let img { coverImages[item.id] = img }
@@ -255,7 +261,10 @@ struct SLDramaListView: View {
             guard gen == loadGeneration else { return }
             if reset {
                 items = result.items
-                coverImages.removeAll()
+                // 只清掉不再出现在新列表里的封面；保留仍在列表中的图，
+                // 避免从详情页返回触发刷新时所有封面一起闪成占位图。
+                let validIDs = Set(result.items.map(\.id))
+                coverImages = coverImages.filter { validIDs.contains($0.key) }
             } else {
                 var seen = Set(items.map(\.id))
                 items += result.items.filter { seen.insert($0.id).inserted }
