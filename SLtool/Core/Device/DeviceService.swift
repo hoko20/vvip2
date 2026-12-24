@@ -157,6 +157,7 @@ final class DeviceService: ObservableObject {
         // 49152（remoted），该端口不接受免回环源。直接给出明确提示，不再反复试探。
         if settings.useDirectLockdown && pairing.isRemote {
             SLDirectLockdownBridge.shared.stop()
+            restoreDefaultGatewayPorts()
             let text = "免回环直连（62078）仅支持本机配对（Classic），当前是远程配对（需要 49152）· 请导入本机配对文件，或打开 LocalDevVPN 并切换「使用本机隧道」"
             state = .failed(text)
             LogStore.shared.error("设备连接失败：\(text)")
@@ -229,7 +230,7 @@ final class DeviceService: ObservableObject {
             didStart = false
             SLDirectLockdownBridge.shared.stop()
             await bind(settings: settings, directBridge: nil)
-            let text = describe(error)
+            let text = describe(error, bridgeMode: bridge != nil)
             state = .failed(text)
             let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
             let channel = bridge == nil ? "LocalDevVPN/远程" : "免回环桥"
@@ -517,7 +518,7 @@ final class DeviceService: ObservableObject {
             case .success(false):
                 lastError = "设备无响应"
             case .failure(let error):
-                lastError = describe(error)
+                lastError = describe(error, bridgeMode: config.directBridgePort != nil)
                 // 终态错误多等也不会自愈，立刻失败，避免「测试连接」空转。
                 if case .noVPN = error {
                     throw SLToolError.deviceUnavailable(lastError)
@@ -527,7 +528,7 @@ final class DeviceService: ObservableObject {
                 if attempt >= 1, config.directBridgePort == nil, case .noDevice = error {
                     throw SLToolError.deviceUnavailable("找不到设备地址 · 请打开「使用本机隧道」并确认 LocalDevVPN 已连接")
                 }
-                // 桥模式下对端不可达（例如 49152 握手失败）同样留一轮即止。
+                // 桥模式下 62078 对端不可达时同样留一轮即止。
                 if attempt >= 1, config.directBridgePort != nil, case .notReachable = error {
                     throw SLToolError.deviceUnavailable(lastError)
                 }
@@ -591,7 +592,7 @@ final class DeviceService: ObservableObject {
         await Minimuxer.shared.core.bindConnectionConfig(binding)
     }
 
-    private func describe(_ error: Error) -> String {
+    private func describe(_ error: Error, bridgeMode: Bool = false) -> String {
         let raw: String
         if let minimuxerError = error as? MinimuxerError {
             raw = Minimuxer.shared.core.describeError(minimuxerError)
@@ -600,7 +601,9 @@ final class DeviceService: ObservableObject {
         }
 
         if raw.contains("NoVPN") || raw.localizedCaseInsensitiveContains("utun interface") {
-            return "没有检测到 LocalDevVPN 的隧道。请先打开 LocalDevVPN 并等它连上，再回到这里重试"
+            return bridgeMode
+                ? "免回环桥 62078 握手失败：未检测到可用隧道（\(raw)）"
+                : "没有检测到 LocalDevVPN 的隧道。请先打开 LocalDevVPN 并等它连上，再回到这里重试"
         }
         if raw.contains("DownloadImage") || raw.localizedCaseInsensitiveContains("Failed to download file") {
             return "下载开发者磁盘镜像（DDI）失败，通常是访问 GitHub 受限。到「设置 → 连接与高级」把 DDI 镜像切成 ghproxy 或填自定义前缀后重试"

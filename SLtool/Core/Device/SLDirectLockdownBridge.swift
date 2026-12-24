@@ -119,10 +119,7 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
         }
         lock.unlock()
 
-        guard let listener = makeListener() else {
-            lock.unlock()
-            return nil
-        }
+        guard let listener = makeListener() else { return nil }
 
         lock.lock()
         if let existing = info {
@@ -151,6 +148,7 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
             var pfd = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
             let polled = poll(&pfd, 1, 200)
             guard polled > 0 else { continue }
+            guard pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL) == 0 else { break }
             guard pfd.revents & Int16(POLLIN) != 0 else { continue }
 
             var clientAddr = sockaddr_in()

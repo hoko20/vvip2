@@ -36,6 +36,12 @@ struct SLDirectLockdownRoute: Equatable, Sendable {
     }
 }
 
+/// 62078 上游建连失败原因（Result 的 Failure 类型必须遵循 Error）。
+struct SLDirectLockdownError: Error, CustomStringConvertible, Sendable {
+    let message: String
+    var description: String { message }
+}
+
 enum SLDirectLockdownProbe {
     static let lockdownPort: UInt16 = 62078
     private static let connectTimeoutMs: Int32 = 600
@@ -171,11 +177,15 @@ enum SLDirectLockdownProbe {
 
     // MARK: - 62078 上游建连
 
+    private static func fail(_ message: String) -> Result<Int32, SLDirectLockdownError> {
+        .failure(SLDirectLockdownError(message: message))
+    }
+
     /// 建立一条到本机 62078（lockdownd）的双栈连接。成功时移交 fd 所有权，调用方负责 close。
-    static func openUpstream(route: SLDirectLockdownRoute) -> Result<Int32, String> {
+    static func openUpstream(route: SLDirectLockdownRoute) -> Result<Int32, SLDirectLockdownError> {
         let label = route.label
         let fd = socket(AF_INET6, SOCK_STREAM, 0)
-        guard fd >= 0 else { return .failure("\(label): socket errno=\(errno)") }
+        guard fd >= 0 else { return fail("\(label): socket errno=\(errno)") }
         var handedOff = false
         defer { if !handedOff { _ = close(fd) } }
 
@@ -184,9 +194,9 @@ enum SLDirectLockdownProbe {
         var v6only: Int32 = 0
         _ = setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, socklen_t(MemoryLayout<Int32>.size))
         var loIndex = if_nametoindex("lo0")
-        guard loIndex != 0 else { return .failure("\(label): 找不到 lo0") }
+        guard loIndex != 0 else { return fail("\(label): 找不到 lo0") }
         guard setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &loIndex, socklen_t(MemoryLayout<UInt32>.size)) == 0 else {
-            return .failure("\(label): IPV6_BOUND_IF errno=\(errno)")
+            return fail("\(label): IPV6_BOUND_IF errno=\(errno)")
         }
 
         if let sourceBind = route.sourceBind {
@@ -195,14 +205,14 @@ enum SLDirectLockdownProbe {
             source.sin6_family = sa_family_t(AF_INET6)
             let mapped = "::ffff:\(sourceBind)"
             guard mapped.withCString({ inet_pton(AF_INET6, $0, &source.sin6_addr) }) == 1 else {
-                return .failure("\(label): 无效源地址 \(mapped)")
+                return fail("\(label): 无效源地址 \(mapped)")
             }
             let bindRC = withUnsafePointer(to: &source) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                     bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size))
                 }
             }
-            guard bindRC == 0 else { return .failure("\(label): bind errno=\(errno)") }
+            guard bindRC == 0 else { return fail("\(label): bind errno=\(errno)") }
         }
 
         var target = sockaddr_in6()
@@ -210,7 +220,7 @@ enum SLDirectLockdownProbe {
         target.sin6_family = sa_family_t(AF_INET6)
         target.sin6_port = lockdownPort.bigEndian
         guard route.destination.withCString({ inet_pton(AF_INET6, $0, &target.sin6_addr) }) == 1 else {
-            return .failure("\(label): 无效目的地址 \(route.destination)")
+            return fail("\(label): 无效目的地址 \(route.destination)")
         }
 
         let flags = fcntl(fd, F_GETFL, 0)
@@ -223,14 +233,14 @@ enum SLDirectLockdownProbe {
         if connectRC != 0 {
             let err = errno
             guard err == EINPROGRESS || err == EWOULDBLOCK else {
-                return .failure("\(label): connect errno=\(err)")
+                return fail("\(label): connect errno=\(err)")
             }
             var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-            guard poll(&pfd, 1, connectTimeoutMs) > 0 else { return .failure("\(label): connect 超时") }
+            guard poll(&pfd, 1, connectTimeoutMs) > 0 else { return fail("\(label): connect 超时") }
             var soError: Int32 = 0
             var length = socklen_t(MemoryLayout<Int32>.size)
             _ = getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &length)
-            guard soError == 0 else { return .failure("\(label): connect SO_ERROR=\(soError)") }
+            guard soError == 0 else { return fail("\(label): connect SO_ERROR=\(soError)") }
         }
 
         handedOff = true
@@ -239,15 +249,15 @@ enum SLDirectLockdownProbe {
 
     /// 4 字节大端长度 + QueryType plist 帧。
     private static func queryTypeFrame() -> Data {
-        let body: Data
-        do {
-            body = try PropertyListSerialization.data(
-                fromPropertyList: ["Request": "QueryType"],
-                format: .xml,
-                options: 0
-            )
-        } catch {
-            body = Data("<plist version=\"1.0\"><dict><key>Request</key><string>QueryType</string></dict></plist>".utf8)
+        var body = (try? PropertyListSerialization.data(
+            fromPropertyList: ["Request": "QueryType"],
+            format: .xml,
+            options: 0
+        )) ?? Data("<plist version=\"1.0\"><dict><key>Request</key><string>QueryType</string></dict></plist>".utf8)
+        // lockdownd 的 XML plist 期望带 Apple DTD 声明，插在 <plist 之前。
+        let doctype = Data("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n".utf8)
+        if let plistTag = body.range(of: Data("<plist".utf8)) {
+            body.insert(contentsOf: doctype, at: plistTag.lowerBound)
         }
         var header = UInt32(body.count).bigEndian
         var frame = Data()
@@ -283,11 +293,7 @@ enum SLDirectLockdownProbe {
     private static func readFrame(_ fd: Int32, timeoutMs: Int32) -> Data? {
         let deadline = Date().timeIntervalSince1970 + Double(timeoutMs) / 1000.0
         guard let header = readExact(fd, count: 4, deadline: deadline) else { return nil }
-        let payloadLength = header.withUnsafeBytes { raw -> UInt32 in
-            var value: UInt32 = 0
-            withUnsafeMutableBytes(of: &value) { memcpy($0.baseAddress, raw.baseAddress, MemoryLayout<UInt32>.size) }
-            return value.bigEndian
-        }
+        let payloadLength = header.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).bigEndian }
         guard payloadLength > 0, payloadLength <= maxFrameBytes else { return nil }
         return readExact(fd, count: Int(payloadLength), deadline: deadline)
     }
