@@ -43,9 +43,15 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
         if !forceRefresh, let existing = current, existing.remotePairingPort == remotePairingPort {
             return existing
         }
-        let probe = await SLDirectLockdownTransport.runProbe()
+        var probe = await SLDirectLockdownTransport.runProbe()
+        if !probe.reachable, forceRefresh {
+            // 网络切换瞬间（Wi-Fi ↔ 热点）可能有一次假阴性，短暂后重试一次。
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            probe = await SLDirectLockdownTransport.runProbe()
+        }
+        LogStore.shared.info("免回环桥探测：\(probe.reachable ? "可用" : "不可用") · \(probe.detail)")
         for line in probe.attempts {
-            LogStore.shared.info("免回环桥探测：\(line)")
+            LogStore.shared.info("  \(line)")
         }
         guard probe.reachable, let route = probe.route else {
             stop()
