@@ -143,7 +143,7 @@ enum SLDirectLockdownTransport {
         var v6only: Int32 = 0
         _ = setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, socklen_t(MemoryLayout<Int32>.size))
 
-        let loIndex = if_nametoindex("lo0")
+        var loIndex = if_nametoindex("lo0")
         guard loIndex != 0 else { return .failure(.failure("\(route.label): 找不到 lo0")) }
         guard setsockopt(fd, IPPROTO_IPV6, IPV6_BOUND_IF, &loIndex, socklen_t(MemoryLayout<UInt32>.size)) == 0 else {
             return .failure(.failure("\(route.label): IPV6_BOUND_IF errno=\(errno)"))
@@ -297,12 +297,12 @@ enum SLDirectLockdownTransport {
 
     /// 找出第一条可用路径。`verify` 为 nil 时只做 TCP 连接与安静检查；
     /// 探测 62078 时应传入 QueryType 协议帧校验，避免把本机其它高位端口误判为 lockdownd。
-    static func resolveBestRoute(port: UInt16, verify: ((Int32) -> Bool)? = nil) async -> (route: Route?, attempts: [String]) {
+    static func resolveBestRoute(port: UInt16, verify: (@Sendable (Int32) -> Bool)? = nil) async -> (route: Route?, attempts: [String]) {
         let routes = allRoutes()
         guard !routes.isEmpty else {
             return (nil, ["无可用非回环 IPv4 接口（需连接 Wi-Fi 或开启个人热点）"])
         }
-        return await Task.detached(priority: .utility) {
+        return await Task.detached(priority: .utility) { () -> (route: Route?, attempts: [String]) in
             var attempts: [String] = []
             for route in routes {
                 switch open(port: port, route: route) {
@@ -328,7 +328,7 @@ enum SLDirectLockdownTransport {
     static func runProbe() async -> ProbeResult {
         let ios = await MainActor.run { UIDevice.current.systemVersion }
         let frame = queryTypeFrame()
-        let found = await resolveBestRoute(port: MinimuxerConstants.lockdowndPort) { fd in
+        let found = await resolveBestRoute(port: MinimuxerConstants.lockdowndPort) { @Sendable fd in
             guard sendAll(fd, data: frame, timeoutMs: responseTimeoutMs),
                   let response = readFrame(fd, timeoutMs: responseTimeoutMs) else {
                 return false
