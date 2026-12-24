@@ -8,8 +8,6 @@ struct AdvancedView: View {
     @State private var testing = false
     @State private var testResult: String?
     @State private var testOK = false
-    @State private var probingDirect = false
-    @State private var directProbeResult: SLDirectLockdownProbeResult?
 
     enum MirrorMode: String, CaseIterable, Identifiable {
         case github, ghproxy, ghfast, custom
@@ -61,38 +59,29 @@ struct AdvancedView: View {
     private var tunnelCard: some View {
         SLCard {
             VStack(alignment: .leading, spacing: 14) {
-                Toggle(isOn: localVPNBinding) {
+                Toggle(isOn: binding(\.useLocalVPN)) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("使用本机隧道")
+                        Text("使用本机回环隧道")
                             .font(.system(size: 14, weight: .semibold))
-                        Text("设备通过 LocalDevVPN 的隧道访问，保持开启")
+                        Text("iOS 26 / iOS 27 的统一设备通道，Wi-Fi 与个人热点均可续签、安装；需配合本机回环 VPN 使用")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
                 }
                 .tint(SLTheme.accent)
 
-                Toggle(isOn: directLockdownBinding) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("优先免回环直连（Wi-Fi / 热点）")
-                            .font(.system(size: 14, weight: .semibold))
-                        Text("连上 Wi-Fi 或开启个人热点时不再需要 LocalDevVPN；仅支持本机配对（Classic），探测或连接失败自动回退。远程配对与原生直装仍需 LocalDevVPN")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("支持范围")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    supportLine("系统：iOS 26、iOS 27")
+                    supportLine("网络：纯 Wi-Fi、个人热点；Clash Mi 开启 Mobile Data Mode 时纯蜂窝也可")
+                    supportLine("隧道：Clash Mi / Clash Meta（Loopback.yaml）、WireGuard（Loopback.conf）、LocalDevVPN（已安装用户）")
+                    supportLine("配对：iOS 26.4+ 与 iOS 27 推荐「在设备上自助配对」生成远程配对；Classic 本机配对在 26.4+ 需 LocalDevVPN 的 IKEv2 隧道")
                 }
-                .tint(SLTheme.accent)
-
-                Toggle(isOn: empBinding) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("启用 EMProxy（高级）")
-                            .font(.system(size: 14, weight: .semibold))
-                        Text("默认关闭。没装 LocalDevVPN 时才需要，开着更容易连不上")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .tint(SLTheme.accent)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(SLTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                 Divider()
 
@@ -100,51 +89,18 @@ struct AdvancedView: View {
                       text: binding(\.overrideTunnelPeerIP),
                       placeholder: "默认 10.7.0.1")
 
-                Text("LocalDevVPN 一般为 10.7.0.1，已自动填好；只有换过隧道网段才需要改。开关与输入即时生效。")
+                Text("Loopback.yaml / Loopback.conf / LocalDevVPN 的回环地址一般为 10.7.0.1；若隧道配置里改成了其它地址（如 198.18.0.1），填在这里。开关与输入即时生效。")
                     .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
-
-                Divider()
-
-                // 只读能力探测：只发一次未认证的 QueryType，不改任何连接通道。
-                Button {
-                    guard !probingDirect else { return }
-                    probingDirect = true
-                    directProbeResult = nil
-                    Task {
-                        let result = await SLDirectLockdownProbe.run()
-                        directProbeResult = result
-                        probingDirect = false
-                        LogStore.shared.info("免回环直连探测：\(result.reachable ? "可用" : "不可用") · \(result.detail)")
-                        for line in result.attempts {
-                            LogStore.shared.info("  \(line)")
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        if probingDirect {
-                            ProgressView()
-                                .scaleEffect(0.7)
-                        }
-                        Image(systemName: "waveform.path.ecg")
-                        Text(probingDirect ? "检测中…" : "检测免回环直连（只读）")
-                    }
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(SLTheme.accent)
-                }
-                .buttonStyle(.plain)
-                .disabled(probingDirect)
-
-                if let directProbeResult {
-                    Text(directProbeResult.detail)
-                        .font(.system(size: 11))
-                        .foregroundStyle(directProbeResult.reachable ? SLTheme.accent : Color.secondary)
-                    Text("iOS \(directProbeResult.iosVersion) · 仅检测能力，不改变当前连接通道")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
-                }
             }
         }
+    }
+
+    private func supportLine(_ text: String) -> some View {
+        Text("· \(text)")
+            .font(.system(size: 10))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     // MARK: - DDI 镜像
@@ -334,47 +290,6 @@ struct AdvancedView: View {
                 set: { model.settings[keyPath: keyPath] = $0
                        model.saveSettings()
                        DeviceService.shared.reset() })
-    }
-
-    /// 三种设备连接通道互斥，打开其中任意一个时自动关闭另外两个，
-    /// 避免「免回环直连 + LocalDevVPN / EMProxy」同时勾选造成端口与隧道冲突。
-    private var directLockdownBinding: Binding<Bool> {
-        Binding(get: { model.settings.useDirectLockdown },
-                set: { enabled in
-                    model.settings.useDirectLockdown = enabled
-                    if enabled {
-                        model.settings.useLocalVPN = false
-                        model.settings.enableEMP = false
-                    }
-                    model.saveSettings()
-                    DeviceService.shared.reset()
-                })
-    }
-
-    private var localVPNBinding: Binding<Bool> {
-        Binding(get: { model.settings.useLocalVPN },
-                set: { enabled in
-                    model.settings.useLocalVPN = enabled
-                    if enabled {
-                        model.settings.useDirectLockdown = false
-                        model.settings.enableEMP = false
-                    }
-                    model.saveSettings()
-                    DeviceService.shared.reset()
-                })
-    }
-
-    private var empBinding: Binding<Bool> {
-        Binding(get: { model.settings.enableEMP },
-                set: { enabled in
-                    model.settings.enableEMP = enabled
-                    if enabled {
-                        model.settings.useDirectLockdown = false
-                        model.settings.useLocalVPN = false
-                    }
-                    model.saveSettings()
-                    DeviceService.shared.reset()
-                })
     }
 
     private func field(label: String, text: Binding<String>, placeholder: String) -> some View {

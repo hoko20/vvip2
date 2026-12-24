@@ -239,13 +239,9 @@ struct Settings: Codable {
     /// 该来源同步时记下的 overrides 快照，本地被改过后可判定为「不一致」
     var clientInfoSourceJSON: String = ""
     var xcodeVersion: String = "26.0 (26A242)"
+    /// 是否启用本机回环隧道（iOS 26 / 27 唯一的设备通道）。
+    /// 默认开；关闭后连接会明确提示，不再有其它通道分支。
     var useLocalVPN: Bool = true
-    /// 优先使用免回环直连（本机高位端口转发到 lockdownd 62078），
-    /// 仅在连上 Wi-Fi 或开启个人热点时可用；探测/连接失败自动回退 LocalDevVPN。
-    /// 默认关，老配置缺字段自动落 false，零回归。
-    var useDirectLockdown: Bool = false
-    /// 是否启用 App 内 EMProxy；SideStore 默认关闭，交给 LocalDevVPN 的真实隧道
-    var enableEMP: Bool = false
     /// DDI 下载镜像前缀（空 = 直连 GitHub）
     var ddiMirrorPrefix: String = ""
     /// 自身续签用的 IPA 下载地址（空 = 用当前包重新签名）
@@ -278,10 +274,9 @@ struct Settings: Codable {
     var launchMode: ContainerLaunchMode = .classic
     /// 容器导入 IPA 时进度条的展示样式。默认弹窗居中；也可选顶部横条卡片。
     var importProgressStyle: ImportProgressStyle = .dialog
-    /// LocalDevVPN 隧道对端地址。绝大多数环境固定为 10.7.0.1，
-    /// 之前默认留空让库自动发现，隧道已连上却探测失败时用户看不出该填什么。
+    /// 本机回环隧道对端地址（Loopback.yaml / Loopback.conf / LocalDevVPN 默认 10.7.0.1）。
+    /// 若隧道配置里把回环地址改成了其它网段（如 198.18.0.1），改这里即可。
     var overrideTunnelPeerIP: String = "10.7.0.1"
-    var remoteServerIP: String = "10.7.0.1"
     var deviceProbeTimeout: Int = 8000
 
     static let selfBaseBundleID = "com.hoko20.SLtool"
@@ -334,8 +329,6 @@ struct Settings: Codable {
         clientInfoSourceJSON = try c.decodeIfPresent(String.self, forKey: .clientInfoSourceJSON) ?? ""
         xcodeVersion = try c.decodeIfPresent(String.self, forKey: .xcodeVersion) ?? "26.0 (26A242)"
         useLocalVPN = try c.decodeIfPresent(Bool.self, forKey: .useLocalVPN) ?? true
-        useDirectLockdown = try c.decodeIfPresent(Bool.self, forKey: .useDirectLockdown) ?? false
-        enableEMP = try c.decodeIfPresent(Bool.self, forKey: .enableEMP) ?? false
         ddiMirrorPrefix = try c.decodeIfPresent(String.self, forKey: .ddiMirrorPrefix) ?? ""
         selfUpdateURL = try c.decodeIfPresent(String.self, forKey: .selfUpdateURL) ?? ""
         importUsesTeamID = try c.decodeIfPresent(Bool.self, forKey: .importUsesTeamID) ?? true
@@ -354,7 +347,6 @@ struct Settings: Codable {
         // 用户显式填过其它地址时原样保留。
         let decodedPeerIP = try c.decodeIfPresent(String.self, forKey: .overrideTunnelPeerIP) ?? ""
         overrideTunnelPeerIP = decodedPeerIP.isEmpty ? "10.7.0.1" : decodedPeerIP
-        remoteServerIP = try c.decodeIfPresent(String.self, forKey: .remoteServerIP) ?? "10.7.0.1"
         deviceProbeTimeout = try c.decodeIfPresent(Int.self, forKey: .deviceProbeTimeout) ?? 8000
     }
 }

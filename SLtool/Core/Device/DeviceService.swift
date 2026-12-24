@@ -14,7 +14,7 @@ import MinimuxerCommon
 enum JITFailure: LocalizedError {
     /// 目标 App 尚未运行（底层 "App is not running"）。
     case appNotRunning(app: String)
-    /// 设备通道 / LocalDevVPN 不可用。
+    /// 设备通道 / 本机回环隧道不可用。
     case tunnel(String)
     /// attach 被系统拒绝或超时。
     case attachRejected(reason: String, requiresTXM: Bool)
@@ -26,7 +26,7 @@ enum JITFailure: LocalizedError {
         case .appNotRunning(let app):
             return "「\(app)」还没有运行。请先打开它并切到后台，再点「启用 JIT」。"
         case .tunnel(let text):
-            return "设备通道不可用：\(text)。请确认 LocalDevVPN 已连接。"
+            return "设备通道不可用：\(text)。请确认本机回环隧道已连接（Clash Mi / WireGuard / LocalDevVPN）。"
         case .attachRejected(let reason, let requiresTXM):
             if requiresTXM {
                 return "调试器附加失败。本机属于 TXM 机型，必须在 App 启动时由调试器响应内存准备请求；当前轻量 attach 方式无法完成该握手。\(reason)"
@@ -82,11 +82,6 @@ final class TunnelConfig: @unchecked Sendable {
     var tunnelPeerReachable = false
     var overrideTunnelPeerIp = ""
     var overrideTunnelPeerReachable = false
-    var remoteServerIp = "10.7.0.1"
-    var remoteReachable = false
-    var useLocalVPN = true
-    /// 免回环本机转发桥端口；非 nil 时连接模式临时切到 .remoteServer(127.0.0.1)
-    var directBridgePort: UInt16?
 }
 
 /// 设备通道：启动 minimuxer、挂载 DDI、安装/卸载应用。
@@ -153,153 +148,81 @@ final class DeviceService: ObservableObject {
             activePairing = pairing.content
         }
 
-        // 免回环通道只覆盖 62078（lockdownd）；远程配对（rppairing）必经
-        // 49152（remoted），该端口不接受免回环源。直接给出明确提示，不再反复试探。
-        if settings.useDirectLockdown && pairing.isRemote {
-            SLDirectLockdownBridge.shared.stop()
-            restoreDefaultGatewayPorts()
-            let text = "免回环直连（62078）仅支持本机配对（Classic），当前是远程配对（需要 49152）· 请导入本机配对文件，或打开 LocalDevVPN 并切换「使用本机隧道」"
+        guard settings.useLocalVPN else {
+            let text = "本机回环隧道已关闭。请在「设置 → 连接与高级」打开「本机回环隧道」后重试"
             state = .failed(text)
             LogStore.shared.error("设备连接失败：\(text)")
             throw SLToolError.deviceUnavailable(text)
         }
 
-        // 开关关闭或探测失败时，确保不残留上一次的免回环桥与端口改写。
-        // 每次连接都重验路由：Wi-Fi ↔ 个人热点切换后 en0/bridge100 会变化，
-        // 旧桥虽仍在监听，但上游 bind 的源地址已失效，必须重新探测并重建。
-        let bridge: SLDirectLockdownBridge.Info?
-        if settings.useDirectLockdown {
-            bridge = await SLDirectLockdownBridge.shared.startIfAvailable(forceRefresh: true)
-            if bridge == nil {
-                LogStore.shared.warn("免回环直连当前不可用，请打开「使用本机隧道」后重试")
-            }
-        } else {
-            SLDirectLockdownBridge.shared.stop()
-            bridge = nil
-        }
-
-        // 桥端口或开关发生变化时，已建立的 minimuxer 通道必须重建；
-        // 否则直接复用 .ready，避免每次刷新都重走 DDI 挂载。
-        if config.directBridgePort != bridge?.lockdownPort {
-            didStart = false
-            state = .idle
-            self.udid = nil
-        }
-        if state == .ready, let udid { return udid }
-        state = .connecting
-
         let startedAt = Date()
         do {
             // 必须在 bind 之前：bindConnectionConfig 内部会立即做一次 TCP 探测，
-            // 若此时探测超时仍是上次的 8000ms，光是不可达地址就要空等 8 秒。
+            // 沿用旧的 8000ms 超时会让不可达地址空等 8 秒。
             Minimuxer.shared.set(MinimuxerParams(deviceProbeTimeout: settings.deviceProbeTimeout))
-            // 连接前先做毫秒级通道预检：没有隧道/桥端口不通时立刻给出明确原因，
-            // 不进入 bind / core.start + waitUntilReady 的长重试。
-            if settings.useDirectLockdown && bridge == nil {
-                throw SLToolError.deviceUnavailable("免回环直连当前不可用（无可用非回环接口，或 62078 上游不可达）· 请打开 LocalDevVPN 后切换「使用本机隧道」，详情见运行日志「免回环桥」")
-            }
-            try preflight(bridge: bridge, settings: settings)
-            await bind(settings: settings, directBridge: bridge)
-            do {
-                let udid = try await startCoreAndWait(pairing: pairing, settings: settings)
-                let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
-                let channel = bridge == nil ? "LocalDevVPN/远程" : "免回环桥"
-                LogStore.shared.info("设备连接成功（耗时 \(elapsed) 秒，通道 \(channel)）")
-                return udid
-            } catch {
-                guard bridge != nil else { throw error }
-                // 只有 LocalDevVPN 真的存在时才回退；否则强行切到 .localVPN 只会
-                // 再空等一轮 NoVPN，并把「免回环握手失败」误报成「没开 LocalDevVPN」。
-                guard isLocalVPNReachable(settings: settings) else {
-                    throw SLToolError.deviceUnavailable(
-                        "免回环通道握手失败：\(error.localizedDescription) · 可打开 LocalDevVPN 后切到「使用本机隧道」兜底；详情见运行日志「免回环桥」"
-                    )
+
+            let peer = settings.overrideTunnelPeerIP.isEmpty ? "10.7.0.1" : settings.overrideTunnelPeerIP
+            // 远程配对：iOS 27 上 remotepairingd 端口可能从 49152 漂移，
+            // 发现后注入 minimuxer，保证隧道对端探测与 RSD 握手都用实际端口。
+            var rpPort: UInt16 = MinimuxerConstants.remotePairingPort
+            if pairing.isRemote {
+                if let found = await SLLoopbackTunnel.resolveRemotePairingPort(host: peer) {
+                    rpPort = found
                 }
-                LogStore.shared.warn("免回环通道连接失败，自动回退 LocalDevVPN：\(error.localizedDescription)")
-                SLDirectLockdownBridge.shared.stop()
-                await bind(settings: settings, directBridge: nil, forceLocalVPN: true)
-                didStart = false
-                state = .connecting
-                try? await Minimuxer.shared.core.stop()
-                try? await Minimuxer.shared.emproxy.stop()
-                let udid = try await startCoreAndWait(pairing: pairing, settings: settings)
-                LogStore.shared.info("设备连接成功（回退 LocalDevVPN，耗时 \(String(format: "%.1f", Date().timeIntervalSince(startedAt))) 秒）")
+                Minimuxer.shared.set(MinimuxerParams(remotePairingPort: rpPort))
+                if rpPort != MinimuxerConstants.remotePairingPort {
+                    LogStore.shared.info("发现 remotepairingd 动态端口：\(rpPort)")
+                }
+            }
+
+            try preflight(peer: peer, servicePort: pairing.isRemote ? rpPort : MinimuxerConstants.lockdowndPort)
+            // 每次连接都做毫秒级预检，Wi-Fi ↔ 热点切换后不会拿旧 endpoint 假成功；
+            // 隧道仍在则直接复用 .ready，避免每次刷新重走 DDI 挂载。
+            if state == .ready, let udid {
+                await Minimuxer.shared.network.refreshEndpoint()
                 return udid
             }
+            state = .connecting
+            await bind(settings: settings)
+            let udid = try await startCoreAndWait(pairing: pairing)
+            let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
+            LogStore.shared.info("设备连接成功（耗时 \(elapsed) 秒，通道 本机回环隧道 · \(pairing.modeText)）")
+            return udid
         } catch {
             didStart = false
-            SLDirectLockdownBridge.shared.stop()
-            await bind(settings: settings, directBridge: nil)
-            let text = describe(error, bridgeMode: bridge != nil)
+            let text = describe(error)
             state = .failed(text)
             let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
-            let channel = bridge == nil ? "LocalDevVPN/远程" : "免回环桥"
-            LogStore.shared.error("设备连接失败（耗时 \(elapsed) 秒，通道 \(channel)）：\(text)")
+            LogStore.shared.error("设备连接失败（耗时 \(elapsed) 秒，通道 本机回环隧道）：\(text)")
             throw SLToolError.deviceUnavailable(text)
         }
     }
 
-    /// 连接前快速判定当前通道是否具备最起码的可达性（不启动设备握手）。
-    private func preflight(bridge: SLDirectLockdownBridge.Info?, settings: Settings) throws {
-        if let bridge {
-            guard SLDirectLockdownProbe.isTCPReachable(host: bridge.host, port: bridge.lockdownPort) else {
-                throw SLToolError.deviceUnavailable("免回环桥 62078 端口不可达（\(bridge.host):\(bridge.lockdownPort)），请打开 LocalDevVPN 兜底")
-            }
-            LogStore.shared.info("免回环桥端口预检通过：\(bridge.lockdownPort) → 62078")
-            return
+    /// 连接前快速判定本机回环隧道是否可用（不启动设备握手）。
+    private func preflight(peer: String, servicePort: UInt16) throws {
+        guard SLLoopbackTunnel.hasUTunInterface() else {
+            throw SLToolError.deviceUnavailable(
+                "没有检测到本机回环隧道（utun）。请打开 Clash Mi / Clash Meta 并启用 Loopback，或打开 WireGuard（Loopback.conf）/ LocalDevVPN 后重试"
+            )
         }
-        if settings.useLocalVPN || settings.enableEMP {
-            guard isLocalVPNReachable(settings: settings) else {
-                throw SLToolError.deviceUnavailable("没有检测到 LocalDevVPN 的隧道。请先打开 LocalDevVPN 并等它连上，再回到这里重试")
-            }
-            return
+        let reachable = SLLoopbackTunnel.isReachable(host: peer, port: MinimuxerConstants.lockdowndPort, timeoutMs: 250)
+            || SLLoopbackTunnel.isReachable(host: peer, port: servicePort, timeoutMs: 250)
+        guard reachable else {
+            throw SLToolError.deviceUnavailable(
+                "回环隧道对端 \(peer)（\(servicePort)）不可达。请确认已导入 Loopback.yaml / Loopback.conf（或 LocalDevVPN 已连接），且「覆盖隧道对端 IP」与隧道回环地址一致"
+            )
         }
-        let host = settings.remoteServerIP.isEmpty ? "10.7.0.1" : settings.remoteServerIP
-        guard isPeerReachable(host: host) else {
-            throw SLToolError.deviceUnavailable("远程设备地址 \(host)（62078 / 49152）不可达，请打开 LocalDevVPN 或切换「使用本机隧道」")
-        }
+        LogStore.shared.info("本机回环隧道预检通过：\(peer):\(servicePort)")
     }
 
-    /// 仅看 utun 是否存在会误判：iPhone 上 iCloud/其它 VPN 也会留 utun，
-    /// 必须再确认 LocalDevVPN 的隧道对端（默认 10.7.0.1）真能连通。
-    private func isLocalVPNReachable(settings: Settings) -> Bool {
-        guard SLDirectLockdownProbe.hasLocalVPNInterface() else { return false }
-        let peer = settings.overrideTunnelPeerIP.isEmpty ? "10.7.0.1" : settings.overrideTunnelPeerIP
-        return isPeerReachable(host: peer)
-    }
-
-    private func isPeerReachable(host: String) -> Bool {
-        SLDirectLockdownProbe.isTCPReachable(host: host, port: MinimuxerConstants.lockdowndPort, timeoutMs: 250)
-            || SLDirectLockdownProbe.isTCPReachable(host: host, port: MinimuxerConstants.remotePairingPort, timeoutMs: 250)
-    }
-
-    /// 启动 minimuxer 核心、等待就绪并挂载 DDI。connect 与免回环回退共用。
-    private func startCoreAndWait(pairing: PairingFile, settings: Settings) async throws -> String {
+    /// 启动 minimuxer 核心、等待就绪并挂载 DDI。
+    private func startCoreAndWait(pairing: PairingFile) async throws -> String {
         if !didStart {
             // 之前可能已启动过（换配对 / 退出登录后再连），先彻底停掉再重建
             try? await Minimuxer.shared.core.stop()
             try? await Minimuxer.shared.emproxy.stop()
 
-            // 与 SideStore 一致：默认不启 EMProxy，走 LocalDevVPN 提供的真实隧道；
-            // 只有显式打开 enableEMP 时才在本机起回环代理
-            // 免回环桥与 EMProxy 互斥：EMProxy 的握手探测写死 62078，
-            // 两者同时开会互相干扰，桥模式下直接不启 EMProxy。
-            if settings.enableEMP && config.directBridgePort == nil {
-                let peer = settings.overrideTunnelPeerIP.isEmpty
-                    ? (config.tunnelPeerIp ?? "")
-                    : settings.overrideTunnelPeerIP
-                Minimuxer.shared.emproxy.setHandshakeClient(host: peer,
-                                                            port: MinimuxerConstants.lockdowndPort,
-                                                            enabled: !peer.isEmpty)
-                LogStore.shared.info("启动本机 EMProxy…")
-                try await Minimuxer.shared.emproxy.start()
-            } else {
-                LogStore.shared.info(config.directBridgePort == nil
-                                     ? "使用 LocalDevVPN 隧道（未启用 EMProxy）"
-                                     : "使用免回环直连桥（未启用 EMProxy）")
-            }
-
-            LogStore.shared.info("启动设备通道…（\(pairing.modeText)）")
+            LogStore.shared.info("启动设备通道…（本机回环隧道 · \(pairing.modeText)）")
             do {
                 try await Minimuxer.shared.core.start(pairingFile: pairing.content,
                                                       mountPath: AppPaths.documents.path)
@@ -314,7 +237,7 @@ final class DeviceService: ObservableObject {
             didStart = true
 
             // core.start 内部已启动 network 监听；主动刷新一次 endpoint，
-            // 避免桥/VPN 切换后还要等下一次 NWPath 事件才更新 deviceEndpointIp。
+            // 避免隧道切换后还要等下一次 NWPath 事件才更新 deviceEndpointIp。
             await Minimuxer.shared.network.refreshEndpoint()
         }
 
@@ -500,8 +423,6 @@ final class DeviceService: ObservableObject {
         udid = nil
         didStart = false
         activePairing = nil
-        SLDirectLockdownBridge.shared.stop()
-        restoreDefaultGatewayPorts()
     }
 
     private func waitUntilReady() async throws {
@@ -518,18 +439,17 @@ final class DeviceService: ObservableObject {
             case .success(false):
                 lastError = "设备无响应"
             case .failure(let error):
-                lastError = describe(error, bridgeMode: config.directBridgePort != nil)
+                lastError = describe(error)
                 // 终态错误多等也不会自愈，立刻失败，避免「测试连接」空转。
                 if case .noVPN = error {
                     throw SLToolError.deviceUnavailable(lastError)
                 }
-                // 无桥、无 endpoint（LocalDevVPN 没连上）时没必要空等 6 轮 × 2 秒，
+                // 隧道已连但对端 IP 不对时没必要空等 6 轮 × 2 秒，
                 // 留一轮给网络监听更新 endpoint 后立即给出明确提示。
-                if attempt >= 1, config.directBridgePort == nil, case .noDevice = error {
-                    throw SLToolError.deviceUnavailable("找不到设备地址 · 请打开「使用本机隧道」并确认 LocalDevVPN 已连接")
+                if attempt >= 1, case .noDevice = error {
+                    throw SLToolError.deviceUnavailable("找不到设备地址 · 请确认本机回环隧道已连上，且「覆盖隧道对端 IP」与隧道回环地址一致（默认 10.7.0.1）")
                 }
-                // 桥模式下 62078 对端不可达时同样留一轮即止。
-                if attempt >= 1, config.directBridgePort != nil, case .notReachable = error {
+                if attempt >= 1, case .notReachable = error {
                     throw SLToolError.deviceUnavailable(lastError)
                 }
             }
@@ -540,34 +460,9 @@ final class DeviceService: ObservableObject {
         throw SLToolError.deviceUnavailable(lastError)
     }
 
-    /// 桥关闭后必须把 gateway 的 lockdown/unknown/rppairing 端口恢复为系统默认，
-    /// 否则下一次 LocalDevVPN 连接会继续去连已关闭的桥端口。
-    private func restoreDefaultGatewayPorts() {
-        config.directBridgePort = nil
-        Minimuxer.shared.gateway.setPort(MinimuxerConstants.lockdowndPort, for: .lockdown)
-        Minimuxer.shared.gateway.setPort(MinimuxerConstants.remotePairingPort, for: .unknown)
-        Minimuxer.shared.gateway.setPort(MinimuxerConstants.remotePairingPort, for: .rppairing)
-    }
-
-    private func bind(
-        settings: Settings,
-        directBridge: SLDirectLockdownBridge.Info?,
-        forceLocalVPN: Bool = false
-    ) async {
-        config.useLocalVPN = forceLocalVPN || settings.useLocalVPN
+    /// 固定绑定本机回环隧道（.localVPN）：iOS 26 / 27 在 Wi-Fi、热点下的统一通道。
+    private func bind(settings: Settings) async {
         config.overrideTunnelPeerIp = settings.overrideTunnelPeerIP
-        config.remoteServerIp = settings.remoteServerIP
-
-        if let bridge = directBridge {
-            // 复用 minimuxer 既有的 .remoteServer 模式：endpoint 指向 127.0.0.1，
-            // 本机高位端口转发到 62078（lockdownd）；不动 .rppairing 端口。
-            config.remoteServerIp = bridge.host
-            config.directBridgePort = bridge.lockdownPort
-            Minimuxer.shared.gateway.setPort(bridge.lockdownPort, for: .lockdown)
-            Minimuxer.shared.gateway.setPort(bridge.lockdownPort, for: .unknown)
-        } else {
-            restoreDefaultGatewayPorts()
-        }
 
         let binding = ConnectionConfigBinding(
             setTunnelIfaceIp: { [config] value in config.tunnelIfaceIp = value },
@@ -575,24 +470,17 @@ final class DeviceService: ObservableObject {
             setTunnelPeerSubnetMask: { [config] value in config.tunnelPeerSubnetMask = value },
             setTunnelPeerReachable: { [config] value in config.tunnelPeerReachable = value },
             setTunnelIfaceSubnetMask: { [config] value in config.tunnelIfaceSubnetMask = value },
-            getRemoteServerIp: { [config] in config.remoteServerIp },
-            setRemoteReachable: { [config] value in config.remoteReachable = value },
+            getRemoteServerIp: { "" },
+            setRemoteReachable: { _ in },
             getOverrideTunnelPeerIp: { [config] in config.overrideTunnelPeerIp },
             setOverrideTunnelPeerReachable: { [config] value in config.overrideTunnelPeerReachable = value },
-            getConnectionMode: { [config] in
-                config.directBridgePort == nil && config.useLocalVPN ? .localVPN : .remoteServer
-            },
-            resolveServicePort: { [config] servicePort in
-                guard let lockdownPort = config.directBridgePort else { return servicePort }
-                // 只把 62078 系端口改到桥；远程配对端口保持系统默认，避免误改。
-                if servicePort.protocolType == .rppairing { return servicePort }
-                return ServicePort(protocolType: servicePort.protocolType, port: lockdownPort)
-            }
+            getConnectionMode: { .localVPN },
+            resolveServicePort: nil
         )
         await Minimuxer.shared.core.bindConnectionConfig(binding)
     }
 
-    private func describe(_ error: Error, bridgeMode: Bool = false) -> String {
+    private func describe(_ error: Error) -> String {
         let raw: String
         if let minimuxerError = error as? MinimuxerError {
             raw = Minimuxer.shared.core.describeError(minimuxerError)
@@ -601,17 +489,17 @@ final class DeviceService: ObservableObject {
         }
 
         if raw.contains("NoVPN") || raw.localizedCaseInsensitiveContains("utun interface") {
-            return bridgeMode
-                ? "免回环桥 62078 握手失败：未检测到可用隧道（\(raw)）"
-                : "没有检测到 LocalDevVPN 的隧道。请先打开 LocalDevVPN 并等它连上，再回到这里重试"
+            return "没有检测到本机回环隧道（utun）。请打开 Clash Mi / Clash Meta 并启用 Loopback，或打开 WireGuard（Loopback.conf）/ LocalDevVPN 后重试"
+        }
+        if let minimuxerError = error as? MinimuxerError, case .invalidVPN = minimuxerError {
+            return "iOS 26.4+ 的本机配对（Classic）需要 IKEv2 隧道。请到「设置 → 配对文件 → 在设备上自助配对」生成远程配对（RPPairing），或改用 LocalDevVPN；Wi-Fi / 热点下均可续签安装"
         }
         if raw.contains("DownloadImage") || raw.localizedCaseInsensitiveContains("Failed to download file") {
             return "下载开发者磁盘镜像（DDI）失败，通常是访问 GitHub 受限。到「设置 → 连接与高级」把 DDI 镜像切成 ghproxy 或填自定义前缀后重试"
         }
         if raw.contains("NoDevice") || raw.localizedCaseInsensitiveContains("tunnel peer IP") {
             // 隧道其实已经建起来、但对端地址不对时也会报这个错。
-            // 提示里同时给出两个检查点，别再让用户以为只是"没开 VPN"。
-            return "找不到设备地址 · 确认 LocalDevVPN 隧道已连上、覆盖 IP 为 10.7.0.1 后点重试"
+            return "找不到设备地址 · 确认本机回环隧道已连上，且「覆盖隧道对端 IP」与隧道回环地址一致（默认 10.7.0.1）"
         }
         return raw
     }
