@@ -63,7 +63,7 @@ struct AdvancedView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("使用本机回环隧道")
                             .font(.system(size: 14, weight: .semibold))
-                        Text("iOS 26 / iOS 27 的统一设备通道，Wi-Fi 与个人热点均可续签、安装；需配合本机回环 VPN 使用")
+                        Text("Wi-Fi / 热点下续签、安装，需配合本机回环 VPN")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
@@ -74,10 +74,10 @@ struct AdvancedView: View {
                     Text("支持范围")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
-                    supportLine("系统：iOS 26、iOS 27")
-                    supportLine("网络：纯 Wi-Fi、个人热点；纯蜂窝数据不支持（需 Wi-Fi 或热点接口）")
-                    supportLine("隧道：Clash Mi / Clash Meta（Loopback.yaml）；已安装 LocalDevVPN 的用户也可继续使用")
-                    supportLine("配对：iOS 26.4+ 与 iOS 27 推荐「在设备上自助配对」生成远程配对；Classic 本机配对在 26.4+ 需 LocalDevVPN 的 IKEv2 隧道")
+                    supportLine("系统：iOS 26 / 27")
+                    supportLine("网络：Wi-Fi、个人热点")
+                    supportLine("隧道：LocalDevVPN、Clash Mi / Clash Meta")
+                    supportLine("配对：在设备上自助配对")
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -89,7 +89,7 @@ struct AdvancedView: View {
                       text: binding(\.overrideTunnelPeerIP),
                       placeholder: "默认 10.7.0.1")
 
-                Text("Loopback.yaml / LocalDevVPN 的回环地址一般为 10.7.0.1；若隧道配置里改成了其它地址（如 198.18.0.1），填在这里。开关与输入即时生效。")
+                Text("默认 10.7.0.1，与隧道配置一致即可")
                     .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
             }
