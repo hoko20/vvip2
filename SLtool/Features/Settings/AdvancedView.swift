@@ -11,6 +11,8 @@ struct AdvancedView: View {
     @State private var testOK = false
     @State private var showLoopbackConf = false
     @State private var copiedConf = false
+    @State private var probingDirect = false
+    @State private var directProbeResult: SLDirectLockdownTransport.ProbeResult?
 
     private static let loopbackConf = """
     [Interface]
@@ -73,11 +75,22 @@ struct AdvancedView: View {
     private var tunnelCard: some View {
         SLCard {
             VStack(alignment: .leading, spacing: 14) {
-                Toggle(isOn: binding(\.useLocalVPN)) {
+                Toggle(isOn: localVPNBinding) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("使用本机回环隧道")
                             .font(.system(size: 14, weight: .semibold))
                         Text("Wi-Fi 下续签、安装，需配合本机回环 VPN")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .tint(SLTheme.accent)
+
+                Toggle(isOn: directLockdownBinding) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("优先免回环直连（无需 VPN）")
+                            .font(.system(size: 14, weight: .semibold))
+                        Text("Wi-Fi / 个人热点下直连本机，无需 VPN")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
@@ -89,7 +102,7 @@ struct AdvancedView: View {
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
                     supportLine("系统：iOS 26 / 27")
-                    supportLine("网络：Wi-Fi（纯数据网不支持）")
+                    supportLine("网络：Wi-Fi、个人热点")
                     supportLine("隧道：LocalDevVPN、Clash Mi / Clash Meta")
                     supportLine("配对：iOS 26 导入配对文件；iOS 27 可在设备上自助配对")
                 }
@@ -106,6 +119,45 @@ struct AdvancedView: View {
                 Text("默认 10.7.0.1，与隧道配置一致即可")
                     .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
+
+                Divider()
+
+                Button {
+                    guard !probingDirect else { return }
+                    probingDirect = true
+                    directProbeResult = nil
+                    Task {
+                        let result = await SLDirectLockdownTransport.runProbe()
+                        directProbeResult = result
+                        probingDirect = false
+                        LogStore.shared.info("免回环直连探测：\(result.reachable ? "可用" : "不可用") · \(result.detail)")
+                        for line in result.attempts {
+                            LogStore.shared.info("  \(line)")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if probingDirect {
+                            ProgressView()
+                                .scaleEffect(0.7)
+                        }
+                        Image(systemName: "waveform.path.ecg")
+                        Text(probingDirect ? "检测中…" : "检测免回环直连（只读）")
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(SLTheme.accent)
+                }
+                .buttonStyle(.plain)
+                .disabled(probingDirect)
+
+                if let directProbeResult {
+                    Text(directProbeResult.detail)
+                        .font(.system(size: 11))
+                        .foregroundStyle(directProbeResult.reachable ? SLTheme.accent : Color.secondary)
+                    Text("iOS \(directProbeResult.iosVersion) · 仅检测能力，不改变当前连接通道")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                }
 
                 Divider()
 
@@ -159,6 +211,27 @@ struct AdvancedView: View {
             .font(.system(size: 10))
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
+    }
+
+    /// 两条通道互斥，且始终保留一条，避免误关后完全无法连接设备。
+    private var directLockdownBinding: Binding<Bool> {
+        Binding(get: { model.settings.useDirectLockdown },
+                set: { enabled in
+                    model.settings.useDirectLockdown = enabled
+                    model.settings.useLocalVPN = !enabled
+                    model.saveSettings()
+                    DeviceService.shared.reset()
+                })
+    }
+
+    private var localVPNBinding: Binding<Bool> {
+        Binding(get: { model.settings.useLocalVPN },
+                set: { enabled in
+                    model.settings.useLocalVPN = enabled
+                    model.settings.useDirectLockdown = !enabled
+                    model.saveSettings()
+                    DeviceService.shared.reset()
+                })
     }
 
     // MARK: - DDI 镜像
