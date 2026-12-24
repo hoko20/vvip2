@@ -242,7 +242,7 @@ struct Settings: Codable {
     /// 是否启用本机回环隧道（Clash Mi / Clash Meta / LocalDevVPN）。
     /// 与「优先免回环直连」互斥；默认开，老配置零回归。
     var useLocalVPN: Bool = true
-    /// 优先免回环直连（Wi-Fi / 个人热点下无需 VPN，直连本机 62078 / 49152）。
+    /// 优先免回环直连（Wi-Fi / 个人热点下无需 VPN，仅直连本机 lockdownd 62078，需本机配对记录）。
     /// 默认关；探测或握手失败时若本机回环隧道可用则自动回退。
     var useDirectLockdown: Bool = false
     /// DDI 下载镜像前缀（空 = 直连 GitHub）
