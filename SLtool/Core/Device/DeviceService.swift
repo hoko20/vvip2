@@ -87,8 +87,6 @@ final class TunnelConfig: @unchecked Sendable {
     var useLocalVPN = true
     /// 免回环本机转发桥端口；非 nil 时连接模式临时切到 .remoteServer(127.0.0.1)
     var directBridgePort: UInt16?
-    /// 转发到 49152（remoted / 远程配对）的本机桥端口
-    var directBridgeRPPort: UInt16?
 }
 
 /// 设备通道：启动 minimuxer、挂载 DDI、安装/卸载应用。
@@ -155,6 +153,16 @@ final class DeviceService: ObservableObject {
             activePairing = pairing.content
         }
 
+        // 免回环通道只覆盖 62078（lockdownd）；远程配对（rppairing）必经
+        // 49152（remoted），该端口不接受免回环源。直接给出明确提示，不再反复试探。
+        if settings.useDirectLockdown && pairing.isRemote {
+            SLDirectLockdownBridge.shared.stop()
+            let text = "免回环直连（62078）仅支持本机配对（Classic），当前是远程配对（需要 49152）· 请导入本机配对文件，或打开 LocalDevVPN 并切换「使用本机隧道」"
+            state = .failed(text)
+            LogStore.shared.error("设备连接失败：\(text)")
+            throw SLToolError.deviceUnavailable(text)
+        }
+
         // 开关关闭或探测失败时，确保不残留上一次的免回环桥与端口改写。
         // 每次连接都重验路由：Wi-Fi ↔ 个人热点切换后 en0/bridge100 会变化，
         // 旧桥虽仍在监听，但上游 bind 的源地址已失效，必须重新探测并重建。
@@ -171,8 +179,7 @@ final class DeviceService: ObservableObject {
 
         // 桥端口或开关发生变化时，已建立的 minimuxer 通道必须重建；
         // 否则直接复用 .ready，避免每次刷新都重走 DDI 挂载。
-        if config.directBridgePort != bridge?.lockdownPort
-            || config.directBridgeRPPort != bridge?.remotePairingPort {
+        if config.directBridgePort != bridge?.lockdownPort {
             didStart = false
             state = .idle
             self.udid = nil
@@ -188,9 +195,7 @@ final class DeviceService: ObservableObject {
             // 连接前先做毫秒级通道预检：没有隧道/桥端口不通时立刻给出明确原因，
             // 不进入 bind / core.start + waitUntilReady 的长重试。
             if settings.useDirectLockdown && bridge == nil {
-                let reason = SLDirectLockdownBridge.shared.rsdFailureReason
-                    ?? "无可用非回环接口，或 62078 上游不可达"
-                throw SLToolError.deviceUnavailable("免回环直连当前不可用：\(reason) · 请打开 LocalDevVPN 后切换「使用本机隧道」，详情见运行日志「免回环桥」")
+                throw SLToolError.deviceUnavailable("免回环直连当前不可用（无可用非回环接口，或 62078 上游不可达）· 请打开 LocalDevVPN 后切换「使用本机隧道」，详情见运行日志「免回环桥」")
             }
             try preflight(bridge: bridge, settings: settings)
             await bind(settings: settings, directBridge: bridge)
@@ -237,12 +242,9 @@ final class DeviceService: ObservableObject {
     private func preflight(bridge: SLDirectLockdownBridge.Info?, settings: Settings) throws {
         if let bridge {
             guard SLDirectLockdownProbe.isTCPReachable(host: bridge.host, port: bridge.lockdownPort) else {
-                throw SLToolError.deviceUnavailable("免回环桥 lockdown 端口不可达（\(bridge.host):\(bridge.lockdownPort)），请打开 LocalDevVPN 兜底")
+                throw SLToolError.deviceUnavailable("免回环桥 62078 端口不可达（\(bridge.host):\(bridge.lockdownPort)），请打开 LocalDevVPN 兜底")
             }
-            guard SLDirectLockdownProbe.isTCPReachable(host: bridge.host, port: bridge.remotePairingPort) else {
-                throw SLToolError.deviceUnavailable("免回环桥远程配对端口不可达（\(bridge.host):\(bridge.remotePairingPort)），请打开 LocalDevVPN 兜底")
-            }
-            LogStore.shared.info("免回环桥端口预检通过：\(bridge.lockdownPort) / \(bridge.remotePairingPort)")
+            LogStore.shared.info("免回环桥端口预检通过：\(bridge.lockdownPort) → 62078")
             return
         }
         if settings.useLocalVPN || settings.enableEMP {
@@ -541,7 +543,6 @@ final class DeviceService: ObservableObject {
     /// 否则下一次 LocalDevVPN 连接会继续去连已关闭的桥端口。
     private func restoreDefaultGatewayPorts() {
         config.directBridgePort = nil
-        config.directBridgeRPPort = nil
         Minimuxer.shared.gateway.setPort(MinimuxerConstants.lockdowndPort, for: .lockdown)
         Minimuxer.shared.gateway.setPort(MinimuxerConstants.remotePairingPort, for: .unknown)
         Minimuxer.shared.gateway.setPort(MinimuxerConstants.remotePairingPort, for: .rppairing)
@@ -558,14 +559,11 @@ final class DeviceService: ObservableObject {
 
         if let bridge = directBridge {
             // 复用 minimuxer 既有的 .remoteServer 模式：endpoint 指向 127.0.0.1，
-            // 两个本机高位端口分别转发到 62078（lockdown）与 49152（remoted）。
-            // 远程配对是 core.start 的必经一步，漏掉 49152 会直接 ConnectionReset。
+            // 本机高位端口转发到 62078（lockdownd）；不动 .rppairing 端口。
             config.remoteServerIp = bridge.host
             config.directBridgePort = bridge.lockdownPort
-            config.directBridgeRPPort = bridge.remotePairingPort
             Minimuxer.shared.gateway.setPort(bridge.lockdownPort, for: .lockdown)
             Minimuxer.shared.gateway.setPort(bridge.lockdownPort, for: .unknown)
-            Minimuxer.shared.gateway.setPort(bridge.remotePairingPort, for: .rppairing)
         } else {
             restoreDefaultGatewayPorts()
         }
@@ -585,12 +583,8 @@ final class DeviceService: ObservableObject {
             },
             resolveServicePort: { [config] servicePort in
                 guard let lockdownPort = config.directBridgePort else { return servicePort }
-                if servicePort.protocolType == .rppairing {
-                    return ServicePort(
-                        protocolType: .rppairing,
-                        port: config.directBridgeRPPort ?? MinimuxerConstants.remotePairingPort
-                    )
-                }
+                // 只把 62078 系端口改到桥；远程配对端口保持系统默认，避免误改。
+                if servicePort.protocolType == .rppairing { return servicePort }
                 return ServicePort(protocolType: servicePort.protocolType, port: lockdownPort)
             }
         )
