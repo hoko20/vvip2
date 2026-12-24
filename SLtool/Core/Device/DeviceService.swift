@@ -170,20 +170,11 @@ final class DeviceService: ObservableObject {
         }
         let bridgeMode = directEligible
         var rpPort: UInt16 = MinimuxerConstants.remotePairingPort
+        var discoveredRPPort: UInt16? = nil
         do {
             // 必须在 bind 之前：bindConnectionConfig 内部会立即做一次 TCP 探测，
             // 沿用旧的 8000ms 超时会让不可达地址空等 8 秒。
             Minimuxer.shared.set(MinimuxerParams(deviceProbeTimeout: settings.deviceProbeTimeout))
-
-            // iOS 的 remotepairingd 端口不固定：从 49152 起顺序分配，被其它服务占用时会顺延
-            // （实测可见 55021 等）；连到被占用的 49152 会 TCP 成功但首包即 RST（errno 54）。
-            // 先问 Bonjour 本机 _remotepairing._tcp，免回环桥与隧道都用真实端口。
-            let discoveredRPPort = await SLNativeInstaller.discoverRemotePairingPort(timeout: 2.0)
-            rpPort = discoveredRPPort ?? MinimuxerConstants.remotePairingPort
-            if let discoveredRPPort {
-                LogStore.shared.info("Bonjour 发现系统远程配对端口：\(discoveredRPPort)")
-                Minimuxer.shared.set(MinimuxerParams(remotePairingPort: discoveredRPPort))
-            }
 
             // 通道 1：免回环直连（Wi-Fi / 个人热点，无需 VPN），仅本机 lockdownd 62078。
             // 每次都 forceRefresh 重验路由，Wi-Fi ↔ 热点切换后不会拿旧接口假成功。
@@ -196,6 +187,19 @@ final class DeviceService: ObservableObject {
             } else {
                 SLDirectLockdownBridge.shared.stop()
                 bridge = nil
+            }
+
+            // iOS 的 remotepairingd 端口不固定：从 49152 起顺序分配，被其它服务占用时会顺延
+            // （实测可见 55021 等）；连到被占用的 49152 会 TCP 成功但首包即 RST（errno 54）。
+            // 先问 Bonjour 本机 _remotepairing._tcp，回环隧道用真实端口。
+            // 纯 Classic 走免回环桥时不依赖 remotepairingd 端口：跳过 0.3~2 秒的 Bonjour 查询。
+            if !directEligible || (bridge == nil && pairing.isRemote) {
+                discoveredRPPort = await SLNativeInstaller.discoverRemotePairingPort(timeout: 2.0)
+                rpPort = discoveredRPPort ?? MinimuxerConstants.remotePairingPort
+                if let discoveredRPPort {
+                    LogStore.shared.info("Bonjour 发现系统远程配对端口：\(discoveredRPPort)")
+                    Minimuxer.shared.set(MinimuxerParams(remotePairingPort: discoveredRPPort))
+                }
             }
 
             let peer = settings.overrideTunnelPeerIP.isEmpty ? "10.7.0.1" : settings.overrideTunnelPeerIP
@@ -241,6 +245,20 @@ final class DeviceService: ObservableObject {
                 return udid
             } catch let directError {
                 guard bridge != nil else { throw directError }
+                // 之前跳过了 Bonjour（纯 Classic 直接走桥）；回退隧道若含远程配对记录，
+                // 现在才需要真实的 remotepairingd 端口。
+                if pairing.isRemote, discoveredRPPort == nil {
+                    let fallbackPeer = settings.overrideTunnelPeerIP.isEmpty ? "10.7.0.1" : settings.overrideTunnelPeerIP
+                    if let port = await SLNativeInstaller.discoverRemotePairingPort(timeout: 1.5) {
+                        rpPort = port
+                        LogStore.shared.info("Bonjour 发现系统远程配对端口：\(port)")
+                        Minimuxer.shared.set(MinimuxerParams(remotePairingPort: port))
+                    } else if let found = await SLLoopbackTunnel.resolveRemotePairingPort(host: fallbackPeer) {
+                        rpPort = found
+                        LogStore.shared.info("发现 remotepairingd 动态端口：\(found)")
+                        Minimuxer.shared.set(MinimuxerParams(remotePairingPort: found))
+                    }
+                }
                 // 免回环桥只走 lockdown；Classic 配对在 iOS 26.4+ 走本机回环隧道还要求
                 // ipsec/IKEv2，只有 utun 时回退必然撞 .invalidVPN，会把真正的失败原因盖掉。
                 let tunnelCanServeClassic = pairing.isRemote || SLLoopbackTunnel.hasIKEv2Interface()
@@ -557,6 +575,17 @@ final class DeviceService: ObservableObject {
                 // 终态错误多等也不会自愈，立刻失败，避免「测试连接」空转。
                 if case .noVPN = error {
                     throw SLToolError.deviceUnavailable(lastError)
+                }
+                // 底层 idevice 的 TCP provider 目前不接收自定义端口，Classic 配对直连会去拨
+                // 127.0.0.1:62078 并被沙盒以 EPERM 拒绝；重试 6 轮只白白多等 12 秒。
+                // 这类权限错误直接终止并给出可操作的提示。
+                if bridgeMode,
+                   lastError.localizedCaseInsensitiveContains("PermissionDenied")
+                    || lastError.localizedCaseInsensitiveContains("Operation not permitted") {
+                    throw SLToolError.deviceUnavailable(
+                        "免回环直连无法访问本机 lockdownd：底层 idevice 引擎把 Classic 配对固定拨向 127.0.0.1:62078，被系统以 EPERM 拒绝（不会随重试恢复）。"
+                        + "请改用带远程配对（RPPairing）的配对文件 + 本机回环隧道；Classic 不受此通道支持"
+                    )
                 }
                 // 隧道已连但对端 IP 不对时没必要空等 6 轮 × 2 秒，
                 // 留一轮给网络监听更新 endpoint 后立即给出明确提示。

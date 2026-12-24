@@ -263,7 +263,10 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
                     }
                     if fromClient { upBytes += received } else { downBytes += received }
                 } else if received == 0 {
-                    closer = fromClient ? "client" : "upstream"
+                    // 记录真正先关闭的一方：半关闭后另一方向也会 EOF，不能覆盖首个原因。
+                    if closer == "generation" {
+                        closer = fromClient ? "client" : "upstream"
+                    }
                     _ = shutdown(toFD, SHUT_WR)
                     if fromClient { clientOpen = false } else { upstreamOpen = false }
                     break

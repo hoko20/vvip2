@@ -104,6 +104,13 @@ struct AdvancedView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
+                if model.settings.useDirectLockdown, let pairing = model.pairing, pairing.hasLockdownRecord {
+                    Text("探测只验证本机 lockdownd（62078）可连；底层 idevice 引擎会把 Classic 配对固定拨向 127.0.0.1:62078，被系统以 EPERM 拒绝，实际会话暂不可建立。请用远程配对（RPPairing）+ 本机回环隧道")
+                        .font(.system(size: 10))
+                        .foregroundStyle(SLTheme.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
                 VStack(alignment: .leading, spacing: 5) {
                     Text("支持范围")
                         .font(.system(size: 11, weight: .semibold))
