@@ -10,6 +10,18 @@ struct PairingFile: Codable, Equatable {
 
     var isRemote: Bool { mode == "rppairing" }
 
+    /// 是否带完整的本机配对（lockdown）记录。合并文件（远程配对 + 本机配对）也返回 true；
+    /// 免回环直连走 lockdownd 62078 时必须使用本机配对记录。
+    var hasLockdownRecord: Bool {
+        guard let data = content.data(using: .utf8),
+              let raw = try? PropertyListSerialization.propertyList(from: data, format: nil),
+              let plist = raw as? [String: Any] else { return false }
+        let keys = ["WiFiMACAddress", "SystemBUID", "RootPrivateKey", "HostPrivateKey",
+                    "HostID", "RootCertificate", "UDID", "EscrowBag",
+                    "HostCertificate", "DeviceCertificate"]
+        return keys.allSatisfy { plist[$0] != nil }
+    }
+
     var modeText: String {
         isRemote ? "远程配对" : "本机配对"
     }

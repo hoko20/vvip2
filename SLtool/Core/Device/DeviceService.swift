@@ -161,7 +161,14 @@ final class DeviceService: ObservableObject {
         }
 
         let startedAt = Date()
-        let bridgeMode = settings.useDirectLockdown
+        // 免回环直连只服务本机 lockdownd（62078），必须带 Classic 本机配对记录才能建会话；
+        // remotepairingd（49152）会立即重置来自本机自身地址的连接，所以 RPPairing-only 文件
+        // 不能用免回环直连，只能走本机回环隧道。
+        let directEligible = settings.useDirectLockdown && pairing.hasLockdownRecord
+        if settings.useDirectLockdown && !pairing.hasLockdownRecord {
+            LogStore.shared.warn("当前配对文件没有本机配对（lockdown）记录，免回环直连只服务本机 lockdownd（62078）；本次改用本机回环隧道")
+        }
+        let bridgeMode = directEligible
         var rpPort: UInt16 = MinimuxerConstants.remotePairingPort
         do {
             // 必须在 bind 之前：bindConnectionConfig 内部会立即做一次 TCP 探测，
@@ -178,14 +185,13 @@ final class DeviceService: ObservableObject {
                 Minimuxer.shared.set(MinimuxerParams(remotePairingPort: discoveredRPPort))
             }
 
-            // 通道 1：免回环直连（Wi-Fi / 个人热点，无需 VPN）。
+            // 通道 1：免回环直连（Wi-Fi / 个人热点，无需 VPN），仅本机 lockdownd 62078。
             // 每次都 forceRefresh 重验路由，Wi-Fi ↔ 热点切换后不会拿旧接口假成功。
             let bridge: SLDirectLockdownBridge.Info?
-            if settings.useDirectLockdown {
-                bridge = await SLDirectLockdownBridge.shared.startIfAvailable(forceRefresh: true,
-                                                                              remotePairingPort: rpPort)
+            if directEligible {
+                bridge = await SLDirectLockdownBridge.shared.startIfAvailable(forceRefresh: true)
                 if bridge == nil {
-                    LogStore.shared.warn("免回环直连当前不可用（需连接 Wi-Fi 或开启个人热点）")
+                    LogStore.shared.warn("免回环直连当前不可用（需连接 Wi-Fi 或开启个人热点且配对文件带本机配对记录），本次改用本机回环隧道")
                 }
             } else {
                 SLDirectLockdownBridge.shared.stop()
@@ -230,13 +236,13 @@ final class DeviceService: ObservableObject {
             do {
                 let udid = try await startCoreAndWait(pairing: pairing, bridge: bridge)
                 let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
-                let channel = bridge == nil ? "本机回环隧道" : "免回环直连"
+                let channel = bridge == nil ? "本机回环隧道" : "免回环直连（lockdownd 62078）"
                 LogStore.shared.info("设备连接成功（耗时 \(elapsed) 秒，通道 \(channel) · \(pairing.modeText)）")
                 return udid
             } catch let directError {
                 guard bridge != nil else { throw directError }
-                // Classic 配对在 iOS 26.4+ 走本机回环隧道还要求 ipsec/IKEv2；
-                // 只有 utun 时回退必然撞 .invalidVPN，会把真正的免回环失败原因盖掉。
+                // 免回环桥只走 lockdown；Classic 配对在 iOS 26.4+ 走本机回环隧道还要求
+                // ipsec/IKEv2，只有 utun 时回退必然撞 .invalidVPN，会把真正的失败原因盖掉。
                 let tunnelCanServeClassic = pairing.isRemote || SLLoopbackTunnel.hasIKEv2Interface()
                 guard tunnelCanServeClassic,
                       SLLoopbackTunnel.hasUTunInterface(),
@@ -278,15 +284,14 @@ final class DeviceService: ObservableObject {
     }
 
     /// 免回环桥端口预检：只探测桥自己监听的 127.0.0.1 高位端口（沙盒允许）。
+    /// 桥只转发本机 lockdownd（62078），不再为 remotepairingd 建监听。
     private func preflightBridge(_ bridge: SLDirectLockdownBridge.Info) throws {
-        let reachable = SLLoopbackTunnel.isReachable(host: bridge.host, port: bridge.lockdownPort, timeoutMs: 800)
-            || SLLoopbackTunnel.isReachable(host: bridge.host, port: bridge.remotePairingPort, timeoutMs: 800)
-        guard reachable else {
+        guard SLLoopbackTunnel.isReachable(host: bridge.host, port: bridge.lockdownPort, timeoutMs: 800) else {
             throw SLToolError.deviceUnavailable(
-                "免回环桥端口不可达（127.0.0.1:\(bridge.lockdownPort) / \(bridge.remotePairingPort)）。请连接 Wi-Fi 或开启个人热点后重试"
+                "免回环桥端口不可达（127.0.0.1:\(bridge.lockdownPort) → 62078）。请连接 Wi-Fi 或开启个人热点后重试"
             )
         }
-        LogStore.shared.info("免回环桥端口预检通过：\(bridge.lockdownPort) → 62078，\(bridge.remotePairingPort) → remotepairingd")
+        LogStore.shared.info("免回环桥端口预检通过：\(bridge.lockdownPort) → 本机 62078（\(bridge.route.label)）")
     }
 
     /// 连接前快速判定本机回环隧道是否可用（不启动设备握手）。
@@ -311,25 +316,35 @@ final class DeviceService: ObservableObject {
         LogStore.shared.info("本机回环隧道预检通过：\(peer):\(servicePort)")
     }
 
+    /// 免回环桥只转发本机 lockdownd（62078），必须按 Classic lockdown 记录建会话；
+    /// 走回环隧道时按配对文件模式选择（合并文件优先远程配对）。
+    private func preferredProtocol(pairing: PairingFile, bridge: SLDirectLockdownBridge.Info?) -> PairingProtocol {
+        if bridge != nil { return .lockdown }
+        return pairing.isRemote ? .rppairing : .lockdown
+    }
+
     /// 启动 minimuxer 核心、等待就绪并挂载 DDI。
     private func startCoreAndWait(pairing: PairingFile, bridge: SLDirectLockdownBridge.Info?) async throws -> String {
+        let preferred = preferredProtocol(pairing: pairing, bridge: bridge)
         if !didStart {
             // 之前可能已启动过（换配对 / 退出登录后再连），先彻底停掉再重建
             try? await Minimuxer.shared.core.stop()
             try? await Minimuxer.shared.emproxy.stop()
 
-            let channel = bridge == nil ? "本机回环隧道" : "免回环直连"
-            LogStore.shared.info("启动设备通道…（\(channel) · \(pairing.modeText)）")
+            let channel = bridge == nil ? "本机回环隧道" : "免回环直连（lockdownd 62078）"
+            LogStore.shared.info("启动设备通道…（\(channel) · \(preferred.rawValue) · \(pairing.modeText)）")
             do {
                 try await Minimuxer.shared.core.start(pairingFile: pairing.content,
-                                                      mountPath: AppPaths.documents.path)
+                                                      mountPath: AppPaths.documents.path,
+                                                      preferred: preferred)
             } catch {
                 // 远程配对偶发握手失败，等一秒重试一次（对应 SideStore 的 withRemotePairingRetry）
-                guard pairing.isRemote else { throw error }
+                guard preferred == .rppairing else { throw error }
                 LogStore.shared.warn("远程配对握手失败，1.5 秒后重试：\(error.localizedDescription)")
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 try await Minimuxer.shared.core.start(pairingFile: pairing.content,
-                                                      mountPath: AppPaths.documents.path)
+                                                      mountPath: AppPaths.documents.path,
+                                                      preferred: preferred)
             }
             didStart = true
 
@@ -581,12 +596,13 @@ final class DeviceService: ObservableObject {
 
         if let bridge {
             // 复用 minimuxer 既有的 .remoteServer 模式：endpoint 指向 127.0.0.1，
-            // 本机高位端口分别转发到 62078 与 remotepairingd；不动预编译 C 库。
+            // 只把 lockdown 指向本机高位端口（桥转发到 62078）；remotepairingd 端口
+            // 保持默认，桥不服务 49152（它会重置来自本机自身地址的连接）。
             config.remoteServerIp = bridge.host
             config.directBridgePort = bridge.lockdownPort
             Minimuxer.shared.gateway.setPort(bridge.lockdownPort, for: .lockdown)
-            Minimuxer.shared.gateway.setPort(bridge.remotePairingPort, for: .rppairing)
-            Minimuxer.shared.gateway.setPort(bridge.remotePairingPort, for: .unknown)
+            Minimuxer.shared.gateway.setPort(rpPort, for: .rppairing)
+            Minimuxer.shared.gateway.setPort(rpPort, for: .unknown)
         } else {
             config.remoteServerIp = "127.0.0.1"
             restoreDefaultGatewayPorts(remotePairingPort: rpPort)
@@ -625,7 +641,7 @@ final class DeviceService: ObservableObject {
         }
         if let minimuxerError = error as? MinimuxerError, case .invalidVPN = minimuxerError {
             return bridgeMode
-                ? "免回环直连握手失败：\(raw)"
+                ? "免回环直连（lockdownd 62078）握手失败：\(raw)。请确认已连接 Wi-Fi 或开启个人热点，且配对文件带本机（Classic）配对记录；也可改用本机回环隧道"
                 : "iOS 26.4+ 的本机配对（Classic）走回环隧道需要 IKEv2（LocalDevVPN）。iOS 27+ 可在「配对文件 → 在设备上自助配对」生成 RPPairing；iOS 26 请改用免回环直连或 LocalDevVPN"
         }
         if raw.contains("DownloadImage") || raw.localizedCaseInsensitiveContains("Failed to download file") {

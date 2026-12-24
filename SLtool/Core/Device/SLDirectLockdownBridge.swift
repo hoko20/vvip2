@@ -2,24 +2,19 @@ import Darwin
 import Foundation
 import MinimuxerCommon
 
-/// 免回环本机多端口转发桥。
+/// 免回环本机 lockdownd 转发桥。
 ///
-/// minimuxer 在 `.remoteServer` 模式下连接 `127.0.0.1:<桥端口>`；本桥在
-/// 本机高位端口监听，按目标端口把流量透明转发到对应的本机系统服务：
-/// - `lockdownPort` → 62078（lockdownd）
-/// - `remotePairingPort` → 49152 或漂移后的 remotepairingd 端口
+/// minimuxer 在 `.remoteServer` 模式下连接 `127.0.0.1:<桥端口>`；本桥在本机高位端口监听，
+/// 把流量透明转发到本机 lockdownd（62078），上游连接使用 `SLDirectLockdownTransport`
+/// 的免回环路径（`::ffff:<接口IPv4>` + `IPV6_BOUND_IF=lo0` + 接口源地址）。
 ///
-/// 上游连接使用 `SLDirectLockdownTransport` 的双栈 socket 直连本机服务，
-/// 不携带凭据、不解析协议、不修改系统路由，失败时直接停止并交由上层回退隧道。
+/// 只转发 62078：iOS 的 remotepairingd（49152）会立即断开来自本机自身地址的连接，
+/// 远程配对（RPPairing）只能走本机回环隧道。
 final class SLDirectLockdownBridge: @unchecked Sendable {
     struct Info: Sendable {
         let host: String
-        /// 对应本机 62078（lockdownd）
+        /// 本机转发监听端口（`127.0.0.1:<lockdownPort>` → 62078）
         let lockdownPort: UInt16
-        /// 本机转发监听端口
-        let remotePairingPort: UInt16
-        /// 上游 remotepairingd 真实端口（Bonjour 发现，默认 49152）
-        let targetRemotePairingPort: UInt16
         let route: SLDirectLockdownTransport.Route
     }
 
@@ -40,9 +35,8 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
 
     /// 启动（或复用）转发桥。任何一步失败都返回 nil，由调用方回退回环隧道。
     /// `forceRefresh` 用于网络切换（Wi-Fi ↔ 个人热点）后重新验证并重建路径。
-    func startIfAvailable(forceRefresh: Bool = false,
-                          remotePairingPort: UInt16 = MinimuxerConstants.remotePairingPort) async -> Info? {
-        if !forceRefresh, let existing = current, existing.targetRemotePairingPort == remotePairingPort {
+    func startIfAvailable(forceRefresh: Bool = false) async -> Info? {
+        if !forceRefresh, let existing = current {
             return existing
         }
         var probe = await SLDirectLockdownTransport.runProbe()
@@ -51,7 +45,7 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
             try? await Task.sleep(nanoseconds: 300_000_000)
             probe = await SLDirectLockdownTransport.runProbe()
         }
-        LogStore.shared.info("免回环桥探测：\(probe.reachable ? "可用" : "不可用") · \(probe.detail)")
+        LogStore.shared.info("免回环直连探测：\(probe.reachable ? "可用" : "不可用") · \(probe.detail)")
         for line in probe.attempts {
             LogStore.shared.info("  \(line)")
         }
@@ -59,14 +53,12 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
             stop()
             return nil
         }
-        if let existing = current,
-           existing.route == route,
-           existing.targetRemotePairingPort == remotePairingPort {
+        if let existing = current, existing.route == route {
             return existing
         }
         stop()
         return await Task.detached(priority: .utility) {
-            self.startWithRoute(route, remotePairingPort: remotePairingPort)
+            self.startWithRoute(route)
         }.value
     }
 
@@ -130,51 +122,33 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
         return (fd, UInt16(bigEndian: bound.sin_port))
     }
 
-    private func startWithRoute(_ route: SLDirectLockdownTransport.Route,
-                                remotePairingPort: UInt16) -> Info? {
+    private func startWithRoute(_ route: SLDirectLockdownTransport.Route) -> Info? {
         lock.lock()
-        if let existing = info, existing.targetRemotePairingPort == remotePairingPort {
+        if let existing = info {
             lock.unlock()
             return existing
         }
         lock.unlock()
 
         guard let lockdownListener = makeListener() else { return nil }
-        guard let pairingListener = makeListener() else {
-            _ = close(lockdownListener.fd)
-            return nil
-        }
 
         lock.lock()
-        if let existing = info, existing.targetRemotePairingPort == remotePairingPort {
+        if let existing = info {
             lock.unlock()
             _ = close(lockdownListener.fd)
-            _ = close(pairingListener.fd)
             return existing
         }
         generation &+= 1
         let gen = generation
         let created = Info(host: "127.0.0.1",
                            lockdownPort: lockdownListener.port,
-                           remotePairingPort: pairingListener.port,
-                           targetRemotePairingPort: remotePairingPort,
                            route: route)
         info = created
         lock.unlock()
 
-        LogStore.shared.info(
-            "免回环桥已启动：62078 → 127.0.0.1:\(created.lockdownPort)，"
-            + "\(remotePairingPort) → 127.0.0.1:\(created.remotePairingPort)（\(route.label)）"
-        )
+        LogStore.shared.info("免回环桥已启动：127.0.0.1:\(created.lockdownPort) → 本机 62078（\(route.label)）")
         DispatchQueue.global(qos: .utility).async { [weak self] in
             self?.acceptLoop(listenFD: lockdownListener.fd,
-                             targetPort: MinimuxerConstants.lockdowndPort,
-                             generation: gen,
-                             route: route)
-        }
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            self?.acceptLoop(listenFD: pairingListener.fd,
-                             targetPort: remotePairingPort,
                              generation: gen,
                              route: route)
         }
@@ -182,7 +156,6 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
     }
 
     private func acceptLoop(listenFD: Int32,
-                            targetPort: UInt16,
                             generation: UInt64,
                             route: SLDirectLockdownTransport.Route) {
         defer { _ = close(listenFD) }
@@ -208,7 +181,6 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
 
             DispatchQueue.global(qos: .utility).async { [weak self] in
                 self?.serve(clientFD: clientFD,
-                            targetPort: targetPort,
                             route: route,
                             generation: generation)
             }
@@ -216,26 +188,29 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
     }
 
     private func serve(clientFD: Int32,
-                       targetPort: UInt16,
                        route: SLDirectLockdownTransport.Route,
                        generation: UInt64) {
         defer { _ = close(clientFD) }
         guard isCurrent(generation) else { return }
         var seen = Set<String>()
         var details: [String] = []
-        switch SLDirectLockdownTransport.openAny(port: targetPort, preferred: route, attempts: { line in
+        switch SLDirectLockdownTransport.openAny(port: MinimuxerConstants.lockdowndPort,
+                                                 preferred: route,
+                                                 attempts: { line in
             if seen.insert(line).inserted { details.append(line) }
         }) {
         case .failure(let error):
-            LogStore.shared.warn("免回环桥上游连接失败（端口 \(targetPort)）：\(error.description)")
-            LogStore.shared.warn("免回环桥上游路径明细：\(details.joined(separator: "；"))")
+            LogStore.shared.warn("免回环桥上游连接失败（端口 62078）：\(error.description)")
+            if !details.isEmpty {
+                LogStore.shared.warn("免回环桥上游路径明细：\(details.joined(separator: "；"))")
+            }
         case .success(let upstream):
             defer { _ = close(upstream.fd) }
             let startedAt = Date()
             let stats = relay(clientFD: clientFD, upstreamFD: upstream.fd, generation: generation)
             let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
             LogStore.shared.info(
-                "免回环桥会话结束：端口 \(targetPort)，上行 \(stats.up) B / 下行 \(stats.down) B，"
+                "免回环桥会话结束：端口 62078，上行 \(stats.up) B / 下行 \(stats.down) B，"
                 + "先关闭=\(stats.closer)，耗时 \(elapsed) 秒（\(upstream.route.label)）"
             )
         }

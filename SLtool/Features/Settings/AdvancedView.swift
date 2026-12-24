@@ -88,14 +88,21 @@ struct AdvancedView: View {
 
                 Toggle(isOn: directLockdownBinding) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("优先免回环直连（无需 VPN）")
+                        Text("优先免回环直连（仅本机配对）")
                             .font(.system(size: 14, weight: .semibold))
-                        Text("Wi-Fi / 个人热点下直连本机，无需 VPN")
+                        Text("Wi-Fi / 个人热点下直连本机 lockdownd（62078），无需 VPN；配对文件需带本机（Classic）配对记录")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
                 }
                 .tint(SLTheme.accent)
+
+                if model.settings.useDirectLockdown, let pairing = model.pairing, !pairing.hasLockdownRecord {
+                    Text("当前配对文件没有本机（Classic）配对记录，免回环直连不会启用，将自动改走本机回环隧道")
+                        .font(.system(size: 10))
+                        .foregroundStyle(SLTheme.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
                 VStack(alignment: .leading, spacing: 5) {
                     Text("支持范围")
@@ -105,6 +112,7 @@ struct AdvancedView: View {
                     supportLine("网络：Wi-Fi、个人热点")
                     supportLine("隧道：LocalDevVPN、Clash Mi / Clash Meta")
                     supportLine("配对：iOS 26 导入配对文件；iOS 27 可在设备上自助配对")
+                    supportLine("免回环直连只服务本机 lockdownd（62078），需本机配对记录；远程配对（RPPairing）请改用本机回环隧道")
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -142,7 +150,7 @@ struct AdvancedView: View {
                                 .scaleEffect(0.7)
                         }
                         Image(systemName: "waveform.path.ecg")
-                        Text(probingDirect ? "检测中…" : "检测免回环直连（只读）")
+                        Text(probingDirect ? "检测中…" : "检测免回环直连 lockdownd（只读）")
                     }
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(SLTheme.accent)
@@ -379,7 +387,7 @@ struct AdvancedView: View {
             VStack(alignment: .leading, spacing: 10) {
                 Text("连接诊断")
                     .font(.system(size: 14, weight: .semibold))
-                Text("会启动隧道、连接设备并检查 DDI，失败原因直接显示在下面。")
+                Text("会按当前通道设置（免回环直连或本机回环隧道）连接设备并检查 DDI，失败原因直接显示在下面。")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
 
