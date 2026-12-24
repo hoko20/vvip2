@@ -5,8 +5,7 @@ import MinimuxerCommon
 /// 本机回环隧道（utun）轻量探测工具。
 ///
 /// iOS 26.4 及以上与 iOS 27 上，设备通道统一为「远程配对（RPPairing）+ 本机回环隧道」：
-/// Clash Mi / Clash Meta（Loopback.yaml，支持 Wi-Fi 与个人热点）、
-/// WireGuard（Loopback.conf，需 Wi-Fi 或热点）、LocalDevVPN（已安装用户）。
+/// Clash Mi / Clash Meta（Loopback.yaml，支持 Wi-Fi 与个人热点）、LocalDevVPN（已安装用户）。
 /// 本工具只做毫秒级可达性判断与 remotepairingd 动态端口发现，不建立任何 socket 转发。
 enum SLLoopbackTunnel {
     /// 系统里是否存在 utun 接口（用户态回环 VPN 已建立）。

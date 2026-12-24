@@ -26,7 +26,7 @@ enum JITFailure: LocalizedError {
         case .appNotRunning(let app):
             return "「\(app)」还没有运行。请先打开它并切到后台，再点「启用 JIT」。"
         case .tunnel(let text):
-            return "设备通道不可用：\(text)。请确认本机回环隧道已连接（Clash Mi / WireGuard / LocalDevVPN）。"
+            return "设备通道不可用：\(text)。请确认本机回环隧道已连接（Clash Mi / Clash Meta 的 Loopback，或 LocalDevVPN）。"
         case .attachRejected(let reason, let requiresTXM):
             if requiresTXM {
                 return "调试器附加失败。本机属于 TXM 机型，必须在 App 启动时由调试器响应内存准备请求；当前轻量 attach 方式无法完成该握手。\(reason)"
@@ -202,7 +202,7 @@ final class DeviceService: ObservableObject {
     private func preflight(peer: String, servicePort: UInt16) throws {
         guard SLLoopbackTunnel.hasUTunInterface() else {
             throw SLToolError.deviceUnavailable(
-                "没有检测到本机回环隧道（utun）。请打开 Clash Mi / Clash Meta 并启用 Loopback，或打开 WireGuard（Loopback.conf）/ LocalDevVPN 后重试"
+                "没有检测到本机回环隧道（utun）。请打开 Clash Mi / Clash Meta 并启用 Loopback，或打开 LocalDevVPN 后重试"
             )
         }
         // 热点下回环首次建连比 Wi-Fi 慢，给两轮 800ms 探测，避免超时假阴性。
@@ -494,7 +494,7 @@ final class DeviceService: ObservableObject {
         }
 
         if raw.contains("NoVPN") || raw.localizedCaseInsensitiveContains("utun interface") {
-            return "没有检测到本机回环隧道（utun）。请打开 Clash Mi / Clash Meta 并启用 Loopback，或打开 WireGuard（Loopback.conf）/ LocalDevVPN 后重试"
+            return "没有检测到本机回环隧道（utun）。请打开 Clash Mi / Clash Meta 并启用 Loopback，或打开 LocalDevVPN 后重试"
         }
         if let minimuxerError = error as? MinimuxerError, case .invalidVPN = minimuxerError {
             return "iOS 26.4+ 的本机配对（Classic）需要 IKEv2 隧道。请到「设置 → 配对文件 → 在设备上自助配对」生成远程配对（RPPairing），或改用 LocalDevVPN；Wi-Fi / 热点下均可续签安装"

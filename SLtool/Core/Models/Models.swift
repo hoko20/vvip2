@@ -274,7 +274,7 @@ struct Settings: Codable {
     var launchMode: ContainerLaunchMode = .classic
     /// 容器导入 IPA 时进度条的展示样式。默认弹窗居中；也可选顶部横条卡片。
     var importProgressStyle: ImportProgressStyle = .dialog
-    /// 本机回环隧道对端地址（Loopback.yaml / Loopback.conf / LocalDevVPN 默认 10.7.0.1）。
+    /// 本机回环隧道对端地址（Loopback.yaml / LocalDevVPN 默认 10.7.0.1）。
     /// 若隧道配置里把回环地址改成了其它网段（如 198.18.0.1），改这里即可。
     var overrideTunnelPeerIP: String = "10.7.0.1"
     var deviceProbeTimeout: Int = 8000
