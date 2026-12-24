@@ -167,11 +167,22 @@ final class DeviceService: ObservableObject {
             // 沿用旧的 8000ms 超时会让不可达地址空等 8 秒。
             Minimuxer.shared.set(MinimuxerParams(deviceProbeTimeout: settings.deviceProbeTimeout))
 
+            // iOS 的 remotepairingd 端口不固定：从 49152 起顺序分配，被其它服务占用时会顺延
+            // （实测可见 55021 等）；连到被占用的 49152 会 TCP 成功但首包即 RST（errno 54）。
+            // 先问 Bonjour 本机 _remotepairing._tcp，免回环桥与隧道都用真实端口。
+            let discoveredRPPort = await SLNativeInstaller.discoverRemotePairingPort(timeout: 2.0)
+            var rpPort: UInt16 = discoveredRPPort ?? MinimuxerConstants.remotePairingPort
+            if let discoveredRPPort {
+                LogStore.shared.info("Bonjour 发现系统远程配对端口：\(discoveredRPPort)")
+                Minimuxer.shared.set(MinimuxerParams(remotePairingPort: discoveredRPPort))
+            }
+
             // 通道 1：免回环直连（Wi-Fi / 个人热点，无需 VPN）。
             // 每次都 forceRefresh 重验路由，Wi-Fi ↔ 热点切换后不会拿旧接口假成功。
             let bridge: SLDirectLockdownBridge.Info?
             if settings.useDirectLockdown {
-                bridge = await SLDirectLockdownBridge.shared.startIfAvailable(forceRefresh: true)
+                bridge = await SLDirectLockdownBridge.shared.startIfAvailable(forceRefresh: true,
+                                                                              remotePairingPort: rpPort)
                 if bridge == nil {
                     LogStore.shared.warn("免回环直连当前不可用（需连接 Wi-Fi 或开启个人热点）")
                 }
@@ -181,9 +192,8 @@ final class DeviceService: ObservableObject {
             }
 
             let peer = settings.overrideTunnelPeerIP.isEmpty ? "10.7.0.1" : settings.overrideTunnelPeerIP
-            // 通道 2（或回退）：本机回环隧道。远程配对需发现动态 remotepairingd 端口。
-            var rpPort: UInt16 = MinimuxerConstants.remotePairingPort
-            if pairing.isRemote, bridge == nil {
+            // 通道 2（或回退）：本机回环隧道。Bonjour 没发现时再做隧道端口扫描。
+            if pairing.isRemote, bridge == nil, discoveredRPPort == nil {
                 if let found = await SLLoopbackTunnel.resolveRemotePairingPort(host: peer) {
                     rpPort = found
                 }
@@ -214,7 +224,7 @@ final class DeviceService: ObservableObject {
                 return udid
             }
             state = .connecting
-            await bind(settings: settings, bridge: bridge)
+            await bind(settings: settings, bridge: bridge, rpPort: rpPort)
 
             do {
                 let udid = try await startCoreAndWait(pairing: pairing, bridge: bridge)
@@ -241,7 +251,7 @@ final class DeviceService: ObservableObject {
                 self.udid = nil
                 try? await Minimuxer.shared.core.stop()
                 try? await Minimuxer.shared.emproxy.stop()
-                await bind(settings: settings, bridge: nil)
+                await bind(settings: settings, bridge: nil, rpPort: rpPort)
                 do {
                     let udid = try await startCoreAndWait(pairing: pairing, bridge: nil)
                     let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
@@ -256,7 +266,7 @@ final class DeviceService: ObservableObject {
         } catch {
             didStart = false
             SLDirectLockdownBridge.shared.stop()
-            await bind(settings: settings, bridge: nil)
+            await bind(settings: settings, bridge: nil, rpPort: rpPort)
             let text = describe(error, bridgeMode: bridgeMode)
             state = .failed(text)
             let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
@@ -275,7 +285,7 @@ final class DeviceService: ObservableObject {
                 "免回环桥端口不可达（127.0.0.1:\(bridge.lockdownPort) / \(bridge.remotePairingPort)）。请连接 Wi-Fi 或开启个人热点后重试"
             )
         }
-        LogStore.shared.info("免回环桥端口预检通过：\(bridge.lockdownPort) → 62078，\(bridge.remotePairingPort) → 远程配对端口")
+        LogStore.shared.info("免回环桥端口预检通过：\(bridge.lockdownPort) → 62078，\(bridge.remotePairingPort) → remotepairingd")
     }
 
     /// 连接前快速判定本机回环隧道是否可用（不启动设备握手）。
@@ -554,15 +564,17 @@ final class DeviceService: ObservableObject {
 
     /// 桥关闭后必须把 gateway 的 lockdown/unknown/rppairing 端口恢复为系统默认，
     /// 否则下一次隧道连接会继续去连已关闭的桥端口。
-    private func restoreDefaultGatewayPorts() {
+    private func restoreDefaultGatewayPorts(remotePairingPort: UInt16 = MinimuxerConstants.remotePairingPort) {
         config.directBridgePort = nil
         config.useLocalVPN = true
         Minimuxer.shared.gateway.setPort(MinimuxerConstants.lockdowndPort, for: .lockdown)
-        Minimuxer.shared.gateway.setPort(MinimuxerConstants.remotePairingPort, for: .unknown)
-        Minimuxer.shared.gateway.setPort(MinimuxerConstants.remotePairingPort, for: .rppairing)
+        Minimuxer.shared.gateway.setPort(remotePairingPort, for: .unknown)
+        Minimuxer.shared.gateway.setPort(remotePairingPort, for: .rppairing)
     }
 
-    private func bind(settings: Settings, bridge: SLDirectLockdownBridge.Info?) async {
+    private func bind(settings: Settings,
+                      bridge: SLDirectLockdownBridge.Info?,
+                      rpPort: UInt16 = MinimuxerConstants.remotePairingPort) async {
         config.useLocalVPN = bridge == nil
         config.overrideTunnelPeerIp = settings.overrideTunnelPeerIP
 
@@ -576,7 +588,7 @@ final class DeviceService: ObservableObject {
             Minimuxer.shared.gateway.setPort(bridge.remotePairingPort, for: .unknown)
         } else {
             config.remoteServerIp = "127.0.0.1"
-            restoreDefaultGatewayPorts()
+            restoreDefaultGatewayPorts(remotePairingPort: rpPort)
         }
 
         let binding = ConnectionConfigBinding(

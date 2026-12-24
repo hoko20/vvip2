@@ -270,7 +270,9 @@ enum SLDirectLockdownTransport {
 
     /// 同步按顺序尝试所有路径，返回第一条可用连接（成功时移交 fd 所有权）。
     /// 优先尝试已探测到的 `preferred`，失败时自动遍历其余接口与策略组合。
-    static func openAny(port: UInt16, preferred: Route? = nil) -> Result<(fd: Int32, route: Route), TransportError> {
+    static func openAny(port: UInt16,
+                        preferred: Route? = nil,
+                        attempts: ((String) -> Void)? = nil) -> Result<(fd: Int32, route: Route), TransportError> {
         var routes = allRoutes()
         if let preferred {
             routes.removeAll { $0 == preferred }
@@ -283,13 +285,16 @@ enum SLDirectLockdownTransport {
         for route in routes {
             switch open(port: port, route: route) {
             case .failure(let error):
+                attempts?(error.description)
                 lastError = error
             case .success(let fd):
                 if expectQuiet(fd) {
                     return .success((fd, route))
                 }
                 _ = close(fd)
-                lastError = .failure("\(route.label): 服务立即关闭连接")
+                let text = "\(route.label): 服务立即关闭连接"
+                attempts?(text)
+                lastError = .failure(text)
             }
         }
         return .failure(lastError)

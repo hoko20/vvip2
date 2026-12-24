@@ -183,15 +183,16 @@ enum SLNativeInstaller {
 
     // MARK: - 端口发现
 
-    /// 系统远程配对服务在启动时由 Bonjour 通告，端口不固定。
-    /// 先看本机 loopback 上的 _remotepairing._tcp，超时回退到 49152。
-    private static func resolvePort(timeout: TimeInterval = 2.5) async -> UInt16 {
+    /// 系统远程配对服务在启动时由 Bonjour 通告，端口不固定（iOS 从 49152 起顺序分配，
+    /// 重启后可能被其它服务占用而顺延到 55021 等高位端口；49152 被占用时连接会被立即 RST）。
+    /// 优先选本机 loopback 接口上的 `_remotepairing._tcp`，发现不到时返回 nil。
+    static func discoverRemotePairingPort(timeout: TimeInterval = 2.5) async -> UInt16? {
         await withCheckedContinuation { continuation in
             let browser = NWBrowser(for: .bonjour(type: "_remotepairing._tcp", domain: "local."), using: .tcp)
             var finished = false
             var probed = false
             var probe: NWConnection?
-            let finish: (UInt16) -> Void = { port in
+            let finish: (UInt16?) -> Void = { port in
                 guard !finished else { return }
                 finished = true
                 // 断开双向捕获环（handler -> finish -> browser/probe），并主动取消在途对象。
@@ -216,7 +217,8 @@ enum SLNativeInstaller {
                     switch state {
                     case .ready, .waiting, .preparing:
                         if let endpoint = connection?.currentPath?.remoteEndpoint,
-                           case .hostPort(_, let port) = endpoint {
+                           case .hostPort(_, let port) = endpoint,
+                           (49152...65535).contains(port.rawValue) {
                             finish(port.rawValue)
                         }
                     default:
@@ -226,8 +228,13 @@ enum SLNativeInstaller {
                 connection.start(queue: .global())
             }
             browser.start(queue: .global())
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { finish(fallbackPort) }
+            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { finish(nil) }
         }
+    }
+
+    /// 原生安装前先问 Bonjour 真实端口，超时回退到 49152。
+    private static func resolvePort(timeout: TimeInterval = 2.5) async -> UInt16 {
+        await discoverRemotePairingPort(timeout: timeout) ?? fallbackPort
     }
 
     // MARK: - 请求构造

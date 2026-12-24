@@ -16,8 +16,10 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
         let host: String
         /// 对应本机 62078（lockdownd）
         let lockdownPort: UInt16
-        /// 对应本机 remotepairingd（默认 49152，含 iOS 27 动态端口）
+        /// 本机转发监听端口
         let remotePairingPort: UInt16
+        /// 上游 remotepairingd 真实端口（Bonjour 发现，默认 49152）
+        let targetRemotePairingPort: UInt16
         let route: SLDirectLockdownTransport.Route
     }
 
@@ -40,7 +42,7 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
     /// `forceRefresh` 用于网络切换（Wi-Fi ↔ 个人热点）后重新验证并重建路径。
     func startIfAvailable(forceRefresh: Bool = false,
                           remotePairingPort: UInt16 = MinimuxerConstants.remotePairingPort) async -> Info? {
-        if !forceRefresh, let existing = current, existing.remotePairingPort == remotePairingPort {
+        if !forceRefresh, let existing = current, existing.targetRemotePairingPort == remotePairingPort {
             return existing
         }
         var probe = await SLDirectLockdownTransport.runProbe()
@@ -59,7 +61,7 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
         }
         if let existing = current,
            existing.route == route,
-           existing.remotePairingPort == remotePairingPort {
+           existing.targetRemotePairingPort == remotePairingPort {
             return existing
         }
         stop()
@@ -131,7 +133,7 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
     private func startWithRoute(_ route: SLDirectLockdownTransport.Route,
                                 remotePairingPort: UInt16) -> Info? {
         lock.lock()
-        if let existing = info {
+        if let existing = info, existing.targetRemotePairingPort == remotePairingPort {
             lock.unlock()
             return existing
         }
@@ -144,7 +146,7 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
         }
 
         lock.lock()
-        if let existing = info {
+        if let existing = info, existing.targetRemotePairingPort == remotePairingPort {
             lock.unlock()
             _ = close(lockdownListener.fd)
             _ = close(pairingListener.fd)
@@ -155,6 +157,7 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
         let created = Info(host: "127.0.0.1",
                            lockdownPort: lockdownListener.port,
                            remotePairingPort: pairingListener.port,
+                           targetRemotePairingPort: remotePairingPort,
                            route: route)
         info = created
         lock.unlock()
@@ -218,9 +221,14 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
                        generation: UInt64) {
         defer { _ = close(clientFD) }
         guard isCurrent(generation) else { return }
-        switch SLDirectLockdownTransport.openAny(port: targetPort, preferred: route) {
+        var seen = Set<String>()
+        var details: [String] = []
+        switch SLDirectLockdownTransport.openAny(port: targetPort, preferred: route, attempts: { line in
+            if seen.insert(line).inserted { details.append(line) }
+        }) {
         case .failure(let error):
             LogStore.shared.warn("免回环桥上游连接失败（端口 \(targetPort)）：\(error.description)")
+            LogStore.shared.warn("免回环桥上游路径明细：\(details.joined(separator: "；"))")
         case .success(let upstream):
             defer { _ = close(upstream.fd) }
             let startedAt = Date()
