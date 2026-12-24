@@ -83,6 +83,7 @@ final class TunnelConfig: @unchecked Sendable {
     var overrideTunnelPeerIp = ""
     var overrideTunnelPeerReachable = false
     var remoteServerIp = "127.0.0.1"
+    var remoteReachable = false
     var useLocalVPN = true
     /// 免回环本机转发桥端口；非 nil 时连接模式临时切到 .remoteServer(127.0.0.1)
     var directBridgePort: UInt16?
