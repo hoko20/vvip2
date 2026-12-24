@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct AdvancedView: View {
     @EnvironmentObject private var model: AppModel
@@ -8,6 +9,19 @@ struct AdvancedView: View {
     @State private var testing = false
     @State private var testResult: String?
     @State private var testOK = false
+    @State private var showLoopbackConf = false
+    @State private var copiedConf = false
+
+    private static let loopbackConf = """
+    [Interface]
+    PrivateKey = AIIeeUDvk3NeAFJ9BWCQvPJize/9WZibMnGJ/0rt5k4=
+    Address = 10.7.0.10/24
+
+    [Peer]
+    PublicKey = kHDoekeYhBvfW9a9UQ+UCmpbG423eejTjcjW+DT+JF0=
+    AllowedIPs = 10.7.0.1/32
+    Endpoint = 127.0.0.1:51820
+    """
 
     enum MirrorMode: String, CaseIterable, Identifiable {
         case github, ghproxy, ghfast, custom
@@ -77,7 +91,7 @@ struct AdvancedView: View {
                     supportLine("系统：iOS 26 / 27")
                     supportLine("网络：Wi-Fi、个人热点")
                     supportLine("隧道：LocalDevVPN、Clash Mi / Clash Meta")
-                    supportLine("配对：在设备上自助配对")
+                    supportLine("配对：iOS 26 导入配对文件；iOS 27 可在设备上自助配对")
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -92,6 +106,50 @@ struct AdvancedView: View {
                 Text("默认 10.7.0.1，与隧道配置一致即可")
                     .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
+
+                Divider()
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) { showLoopbackConf.toggle() }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "chevron.right")
+                            .rotationEffect(.degrees(showLoopbackConf ? 90 : 0))
+                        Text("Loopback.conf 配置内容")
+                        Spacer()
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(SLTheme.accent)
+                }
+                .buttonStyle(.plain)
+
+                if showLoopbackConf {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(Self.loopbackConf)
+                            .font(.system(size: 10, design: .monospaced))
+                            .textSelection(.enabled)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(SLTheme.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                        HStack(spacing: 8) {
+                            Text("WireGuard 配置参考；SLtool 请用 Clash Mi / Clash Meta")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.tertiary)
+                            Spacer()
+                            Button(copiedConf ? "已复制" : "复制") {
+                                UIPasteboard.general.string = Self.loopbackConf
+                                copiedConf = true
+                                Task {
+                                    try? await Task.sleep(nanoseconds: 1_500_000_000)
+                                    copiedConf = false
+                                }
+                            }
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(SLTheme.accent)
+                        }
+                    }
+                }
             }
         }
     }
