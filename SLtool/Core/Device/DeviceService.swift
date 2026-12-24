@@ -162,6 +162,7 @@ final class DeviceService: ObservableObject {
 
         let startedAt = Date()
         let bridgeMode = settings.useDirectLockdown
+        var rpPort: UInt16 = MinimuxerConstants.remotePairingPort
         do {
             // 必须在 bind 之前：bindConnectionConfig 内部会立即做一次 TCP 探测，
             // 沿用旧的 8000ms 超时会让不可达地址空等 8 秒。
@@ -171,7 +172,7 @@ final class DeviceService: ObservableObject {
             // （实测可见 55021 等）；连到被占用的 49152 会 TCP 成功但首包即 RST（errno 54）。
             // 先问 Bonjour 本机 _remotepairing._tcp，免回环桥与隧道都用真实端口。
             let discoveredRPPort = await SLNativeInstaller.discoverRemotePairingPort(timeout: 2.0)
-            var rpPort: UInt16 = discoveredRPPort ?? MinimuxerConstants.remotePairingPort
+            rpPort = discoveredRPPort ?? MinimuxerConstants.remotePairingPort
             if let discoveredRPPort {
                 LogStore.shared.info("Bonjour 发现系统远程配对端口：\(discoveredRPPort)")
                 Minimuxer.shared.set(MinimuxerParams(remotePairingPort: discoveredRPPort))
