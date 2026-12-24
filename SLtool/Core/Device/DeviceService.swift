@@ -205,11 +205,16 @@ final class DeviceService: ObservableObject {
                 "没有检测到本机回环隧道（utun）。请打开 Clash Mi / Clash Meta 并启用 Loopback，或打开 WireGuard（Loopback.conf）/ LocalDevVPN 后重试"
             )
         }
-        let reachable = SLLoopbackTunnel.isReachable(host: peer, port: MinimuxerConstants.lockdowndPort, timeoutMs: 250)
-            || SLLoopbackTunnel.isReachable(host: peer, port: servicePort, timeoutMs: 250)
+        // 热点下回环首次建连比 Wi-Fi 慢，给两轮 800ms 探测，避免超时假阴性。
+        var reachable = false
+        for _ in 0..<2 {
+            reachable = SLLoopbackTunnel.isReachable(host: peer, port: MinimuxerConstants.lockdowndPort, timeoutMs: 800)
+                || SLLoopbackTunnel.isReachable(host: peer, port: servicePort, timeoutMs: 800)
+            if reachable { break }
+        }
         guard reachable else {
             throw SLToolError.deviceUnavailable(
-                "回环隧道对端 \(peer)（\(servicePort)）不可达。请确认已导入 Loopback.yaml / Loopback.conf（或 LocalDevVPN 已连接），且「覆盖隧道对端 IP」与隧道回环地址一致"
+                "回环隧道对端 \(peer)（\(servicePort)）不可达。若刚切换 Wi-Fi / 个人热点，请在 Clash Mi / Clash Meta 中断开并重新连接 Loopback 配置；同时确认「覆盖隧道对端 IP」与配置里的 loopback-address 一致"
             )
         }
         LogStore.shared.info("本机回环隧道预检通过：\(peer):\(servicePort)")

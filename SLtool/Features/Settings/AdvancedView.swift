@@ -75,7 +75,7 @@ struct AdvancedView: View {
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
                     supportLine("系统：iOS 26、iOS 27")
-                    supportLine("网络：纯 Wi-Fi、个人热点；Clash Mi 开启 Mobile Data Mode 时纯蜂窝也可")
+                    supportLine("网络：纯 Wi-Fi、个人热点；纯蜂窝数据不支持（需 Wi-Fi 或热点接口）")
                     supportLine("隧道：Clash Mi / Clash Meta（Loopback.yaml）、WireGuard（Loopback.conf）、LocalDevVPN（已安装用户）")
                     supportLine("配对：iOS 26.4+ 与 iOS 27 推荐「在设备上自助配对」生成远程配对；Classic 本机配对在 26.4+ 需 LocalDevVPN 的 IKEv2 隧道")
                 }
