@@ -77,7 +77,7 @@ struct AdvancedView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("使用本机回环隧道")
                             .font(.system(size: 14, weight: .semibold))
-                        Text("Wi-Fi / 热点下续签、安装，需配合本机回环 VPN")
+                        Text("Wi-Fi 下续签、安装，需配合本机回环 VPN")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
@@ -89,7 +89,7 @@ struct AdvancedView: View {
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
                     supportLine("系统：iOS 26 / 27")
-                    supportLine("网络：Wi-Fi、个人热点")
+                    supportLine("网络：Wi-Fi（纯数据网不支持）")
                     supportLine("隧道：LocalDevVPN、Clash Mi / Clash Meta")
                     supportLine("配对：iOS 26 导入配对文件；iOS 27 可在设备上自助配对")
                 }

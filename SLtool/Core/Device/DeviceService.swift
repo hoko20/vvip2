@@ -205,7 +205,7 @@ final class DeviceService: ObservableObject {
                 "没有检测到本机回环隧道（utun）。请打开 Clash Mi / Clash Meta 并启用 Loopback，或打开 LocalDevVPN 后重试"
             )
         }
-        // 热点下回环首次建连比 Wi-Fi 慢，给两轮 800ms 探测，避免超时假阴性。
+        // 给两轮 800ms 探测，避免回环首次建连慢导致的假阴性。
         var reachable = false
         for _ in 0..<2 {
             reachable = SLLoopbackTunnel.isReachable(host: peer, port: MinimuxerConstants.lockdowndPort, timeoutMs: 800)
@@ -214,7 +214,7 @@ final class DeviceService: ObservableObject {
         }
         guard reachable else {
             throw SLToolError.deviceUnavailable(
-                "回环隧道对端 \(peer)（\(servicePort)）不可达。若刚切换 Wi-Fi / 个人热点，请在 Clash Mi / Clash Meta 中断开并重新连接 Loopback 配置；同时确认「覆盖隧道对端 IP」与配置里的 loopback-address 一致"
+                "回环隧道对端 \(peer)（\(servicePort)）不可达。请连接 Wi-Fi 后重试，并确认本机回环 VPN（Clash Mi / Clash Meta 的 Loopback，或 LocalDevVPN）已连接、「覆盖隧道对端 IP」与隧道回环地址一致；纯数据网与个人热点不支持"
             )
         }
         LogStore.shared.info("本机回环隧道预检通过：\(peer):\(servicePort)")
@@ -465,7 +465,7 @@ final class DeviceService: ObservableObject {
         throw SLToolError.deviceUnavailable(lastError)
     }
 
-    /// 固定绑定本机回环隧道（.localVPN）：iOS 26 / 27 在 Wi-Fi、热点下的统一通道。
+    /// 固定绑定本机回环隧道（.localVPN）：iOS 26 / 27 在 Wi-Fi 下的统一通道。
     private func bind(settings: Settings) async {
         config.overrideTunnelPeerIp = settings.overrideTunnelPeerIP
 
@@ -497,7 +497,7 @@ final class DeviceService: ObservableObject {
             return "没有检测到本机回环隧道（utun）。请打开 Clash Mi / Clash Meta 并启用 Loopback，或打开 LocalDevVPN 后重试"
         }
         if let minimuxerError = error as? MinimuxerError, case .invalidVPN = minimuxerError {
-            return "iOS 26.4+ 的本机配对（Classic）需要 IKEv2 隧道。请到「设置 → 配对文件 → 在设备上自助配对」生成远程配对（RPPairing），或改用 LocalDevVPN；Wi-Fi / 热点下均可续签安装"
+            return "iOS 26.4+ 的本机配对（Classic）需要 IKEv2 隧道。请到「设置 → 配对文件 → 在设备上自助配对」生成远程配对（RPPairing），或改用 LocalDevVPN；Wi-Fi 下可续签安装"
         }
         if raw.contains("DownloadImage") || raw.localizedCaseInsensitiveContains("Failed to download file") {
             return "下载开发者磁盘镜像（DDI）失败，通常是访问 GitHub 受限。到「设置 → 连接与高级」把 DDI 镜像切成 ghproxy 或填自定义前缀后重试"

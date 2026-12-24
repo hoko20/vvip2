@@ -5,7 +5,7 @@ import MinimuxerCommon
 /// 本机回环隧道（utun）轻量探测工具。
 ///
 /// iOS 26.4 及以上与 iOS 27 上，设备通道统一为「远程配对（RPPairing）+ 本机回环隧道」：
-/// Clash Mi / Clash Meta（Loopback.yaml，支持 Wi-Fi 与个人热点）、LocalDevVPN（已安装用户）。
+/// Clash Mi / Clash Meta（Loopback.yaml，Wi-Fi 下使用）、LocalDevVPN（已安装用户）。
 /// 本工具只做毫秒级可达性判断与 remotepairingd 动态端口发现，不建立任何 socket 转发。
 enum SLLoopbackTunnel {
     /// 系统里是否存在 utun 接口（用户态回环 VPN 已建立）。
@@ -23,15 +23,14 @@ enum SLLoopbackTunnel {
     }
 
     /// 探测回环隧道对端端口是否打开。
-    /// 热点下 Clash Mi / Clash Meta 的 gvisor TUN 首次回环建连可能慢于 Wi-Fi，
-    /// 超时给到 800ms，避免 250ms 假阴性把已连通的隧道误判为不可达。
+    /// 超时给到 800ms，避免首次回环建连较慢造成假阴性。
     static func isReachable(host: String, port: UInt16, timeoutMs: Int = 800) -> Bool {
         NetworkUtils.testTCP(ip: host, port: port, timeoutMs: timeoutMs)
     }
 
     /// 探测当前 remotepairingd 端口：先试系统默认 49152，
     /// 不通时并行扫 49153...49167（iOS 27 上端口可能漂移），全部失败返回 nil。
-    /// 热点 / 蜂窝下回环首次建连较慢，失败后再放宽超时重扫一轮。
+    /// 首次建连较慢时，失败后再放宽超时重扫一轮。
     static func resolveRemotePairingPort(host: String) async -> UInt16? {
         let defaultPort: UInt16 = 49152
         if isReachable(host: host, port: defaultPort, timeoutMs: 800) { return defaultPort }
