@@ -317,7 +317,9 @@ final class AppModel: ObservableObject {
             banner = "SLtool 已续签，有效期延长到 \(Self.dateText(record.expiresAt))"
         }
 
-        // 重装后本地记录为空时，自动从 Documents 里的授权文件恢复登录态
+        // 按「连接与高级」开关自动匹配本机 / 远程配对文件，再做 Documents 自动识别。
+        PairingService.shared.reload()
+        PairingService.shared.prefersDirectLockdown = settings.useDirectLockdown
         if PairingService.shared.current == nil {
             PairingService.shared.adoptFromDocuments()
         }
@@ -488,14 +490,18 @@ final class AppModel: ObservableObject {
         embeddedProfileData()
     }
 
-    /// 导入/清除配对文件后同步界面状态
+    /// 导入/清除配对文件或切换通道开关后同步界面状态
     func reloadPairing() {
+        PairingService.shared.prefersDirectLockdown = settings.useDirectLockdown
         pairing = PairingService.shared.current
     }
 
     func saveSettings() {
         persist()
         applyDDIMirror()
+        // 通道开关变化后立刻按新开关自动匹配对应的配对文件
+        PairingService.shared.prefersDirectLockdown = settings.useDirectLockdown
+        pairing = PairingService.shared.current
     }
 
     /// minimuxer 的 DDI 下载地址在 UserDefaults 里可覆盖

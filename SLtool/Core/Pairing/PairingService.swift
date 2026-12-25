@@ -4,7 +4,7 @@ struct PairingFile: Codable, Equatable {
     var content: String
     var udid: String?
     var identifier: String?
-    /// "lockdown"（老式）或 "rppairing"（iOS 17+ 远程配对）
+    /// "lockdown"（本机配对）或 "rppairing"（远程配对）
     var mode: String?
     var importedAt: Date = Date()
 
@@ -13,17 +13,17 @@ struct PairingFile: Codable, Equatable {
     /// 是否带完整的本机配对（lockdown）记录。合并文件（远程配对 + 本机配对）也返回 true；
     /// 免回环直连走 lockdownd 62078 时必须使用本机配对记录。
     var hasLockdownRecord: Bool {
-        guard let data = content.data(using: .utf8),
-              let raw = try? PropertyListSerialization.propertyList(from: data, format: nil),
-              let plist = raw as? [String: Any] else { return false }
-        let keys = ["WiFiMACAddress", "SystemBUID", "RootPrivateKey", "HostPrivateKey",
-                    "HostID", "RootCertificate", "UDID", "EscrowBag",
-                    "HostCertificate", "DeviceCertificate"]
-        return keys.allSatisfy { plist[$0] != nil }
+        Self.parse(content)?["_lockdownOK"] as? Bool == true
+    }
+
+    /// 是否带完整的远程配对（RPPairing）记录。
+    var hasRemoteRecord: Bool {
+        Self.parse(content)?["_remoteOK"] as? Bool == true
     }
 
     var modeText: String {
-        isRemote ? "远程配对" : "本机配对"
+        if hasLockdownRecord && hasRemoteRecord { return "本机 + 远程配对" }
+        return isRemote ? "远程配对" : "本机配对"
     }
 
     var summary: String {
@@ -31,19 +31,111 @@ struct PairingFile: Codable, Equatable {
         guard let value, value.count > 6 else { return modeText }
         return String(value.prefix(8)) + "…" + String(value.suffix(4))
     }
+
+    /// 解析 plist 并附加两种配对记录的完整性标记。
+    fileprivate static func parse(_ content: String) -> [String: Any]? {
+        guard let data = content.data(using: .utf8),
+              let raw = try? PropertyListSerialization.propertyList(from: data, format: nil),
+              var plist = raw as? [String: Any] else { return nil }
+        plist["_remoteOK"] = remoteKeys.allSatisfy { plist[$0] != nil }
+        plist["_lockdownOK"] = lockdownKeys.allSatisfy { plist[$0] != nil }
+        return plist
+    }
+
+    fileprivate static let remoteKeys = ["private_key", "public_key", "identifier"]
+    fileprivate static let lockdownKeys = ["WiFiMACAddress", "SystemBUID", "RootPrivateKey", "HostPrivateKey",
+                                           "HostID", "RootCertificate", "UDID", "EscrowBag",
+                                           "HostCertificate", "DeviceCertificate"]
 }
 
-/// 配对文件导入与校验。
+/// 配对文件导入、双槽位保存与按开关自动匹配。
 final class PairingService {
     static let shared = PairingService()
 
-    private let storeKey = "pairing"
-    private(set) var current: PairingFile?
+    /// 两类配对文件分别保存，互不覆盖；合并文件（同时含两类记录）会同时写入两个槽位。
+    enum Slot: String, CaseIterable {
+        case local
+        case remote
 
-    init() {
-        current = Store.shared.read(PairingFile.self, from: storeKey)
+        var title: String {
+            self == .local ? "本机配对文件" : "远程配对文件"
+        }
+
+        var subtitle: String {
+            self == .local
+                ? "Classic · 免回环直连（本机 lockdownd 62078）"
+                : "RPPairing · 本机回环隧道（49152）"
+        }
+
+        var storeKey: String { "pairing.\(rawValue)" }
     }
 
+    private let legacyKey = "pairing"
+    private var cachedLegacy: PairingFile?
+    private var cachedSlots: [Slot: PairingFile] = [:]
+
+    /// 与「连接与高级」的「优先免回环直连」开关同步，决定 `current` 自动匹配哪一份。
+    var prefersDirectLockdown: Bool = false {
+        didSet {
+            guard oldValue != prefersDirectLockdown else { return }
+            syncLegacy()
+        }
+    }
+
+    init() {
+        reload()
+    }
+
+    func reload() {
+        cachedLegacy = Store.shared.read(PairingFile.self, from: legacyKey)
+        cachedSlots = [:]
+        for slot in Slot.allCases {
+            cachedSlots[slot] = Store.shared.read(PairingFile.self, from: slot.storeKey)
+        }
+        migrateLegacyIfNeeded()
+    }
+
+    /// 老版本只保存一份 `pairing`：按内容自动归档到对应槽位，保留老 key 兼容。
+    private func migrateLegacyIfNeeded() {
+        guard let legacy = cachedLegacy else { return }
+        if legacy.hasRemoteRecord, cachedSlots[.remote] == nil {
+            cachedSlots[.remote] = legacy
+            Store.shared.write(legacy, to: Slot.remote.storeKey)
+        }
+        if legacy.hasLockdownRecord, cachedSlots[.local] == nil {
+            cachedSlots[.local] = legacy
+            Store.shared.write(legacy, to: Slot.local.storeKey)
+        }
+    }
+
+    /// 当前生效的配对文件：按「连接与高级」开关自动匹配。
+    /// - 优先免回环直连 → 本机配对优先（缺失时回退远程配对）
+    /// - 使用本机回环隧道 → 远程配对优先（缺失时回退本机配对）
+    var current: PairingFile? {
+        let preferred: Slot = prefersDirectLockdown ? .local : .remote
+        let fallback: Slot = prefersDirectLockdown ? .remote : .local
+        if let hit = cachedSlots[preferred] { return hit }
+        if let legacy = cachedLegacy,
+           (preferred == .local ? legacy.hasLockdownRecord : legacy.hasRemoteRecord) {
+            return legacy
+        }
+        return cachedSlots[fallback] ?? cachedLegacy
+    }
+
+    /// 当前生效配对文件所在的槽位（便于界面显示「自动使用中」）。
+    var activeSlot: Slot? {
+        guard let cur = current else { return nil }
+        if cachedSlots[.local] == cur { return .local }
+        if cachedSlots[.remote] == cur { return .remote }
+        return cur.hasRemoteRecord && !cur.hasLockdownRecord ? .remote : .local
+    }
+
+    func pair(for slot: Slot) -> PairingFile? { cachedSlots[slot] }
+
+    var localPairing: PairingFile? { cachedSlots[.local] }
+    var remotePairing: PairingFile? { cachedSlots[.remote] }
+
+    @discardableResult
     func importFile(at url: URL) throws -> PairingFile {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
@@ -54,58 +146,72 @@ final class PairingService {
         return try importText(content)
     }
 
+    @discardableResult
     func importText(_ content: String) throws -> PairingFile {
         var trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
         // 从某些编辑器/聊天软件粘贴时会带上 BOM，导致 plist 解析失败
         trimmed = trimmed.replacingOccurrences(of: "\u{FEFF}", with: "")
         guard !trimmed.isEmpty else { throw SLToolError.message("配对文件内容为空") }
 
-        guard let data = trimmed.data(using: .utf8),
-              let raw = try? PropertyListSerialization.propertyList(from: data, format: nil),
-              let plist = raw as? [String: Any] else {
+        guard let plist = PairingFile.parse(trimmed) else {
             throw SLToolError.message("不是有效的配对文件（plist 解析失败）")
         }
-
-        // 与 SideStore 一致的判定顺序：先看远程配对（iOS 17+），再看传统 lockdown
-        let remoteKeys = ["private_key", "public_key", "identifier"]
-        let lockdownKeys = ["WiFiMACAddress", "SystemBUID", "RootPrivateKey", "HostPrivateKey",
-                            "HostID", "RootCertificate", "UDID", "EscrowBag",
-                            "HostCertificate", "DeviceCertificate"]
-
-        let missingRemote = remoteKeys.filter { plist[$0] == nil }
-        let missingLockdown = lockdownKeys.filter { plist[$0] == nil }
-
-        let mode: String
-        if missingRemote.isEmpty {
-            mode = "rppairing"
-        } else if missingLockdown.isEmpty {
-            mode = "lockdown"
-        } else {
+        let hasRemote = plist["_remoteOK"] as? Bool == true
+        let hasLocal = plist["_lockdownOK"] as? Bool == true
+        guard hasRemote || hasLocal else {
             throw SLToolError.message(
-                "无法识别这份配对文件。\n远程配对缺少：\(missingRemote.joined(separator: "、"))\n本机配对缺少：\(missingLockdown.prefix(4).joined(separator: "、"))…"
+                "无法识别这份配对文件。\n远程配对缺少：\(PairingFile.remoteKeys.joined(separator: "、"))\n本机配对缺少：\(PairingFile.lockdownKeys.prefix(4).joined(separator: "、"))…"
             )
         }
 
-        let udid = plist["UDID"] as? String
-        let identifier = plist["identifier"] as? String
+        let mode: String = hasRemote ? "rppairing" : "lockdown"
         let file = PairingFile(content: trimmed,
-                               udid: udid,
-                               identifier: identifier,
+                               udid: plist["UDID"] as? String,
+                               identifier: plist["identifier"] as? String,
                                mode: mode)
-        current = file
-        Store.shared.write(file, to: storeKey)
-        LogStore.shared.info("配对文件已导入")
+        if hasLocal {
+            cachedSlots[.local] = file
+            Store.shared.write(file, to: Slot.local.storeKey)
+        }
+        if hasRemote {
+            cachedSlots[.remote] = file
+            Store.shared.write(file, to: Slot.remote.storeKey)
+        }
+        syncLegacy()
+        LogStore.shared.info("配对文件已导入：\(file.modeText)")
         return file
     }
 
-    func reload() {
-        current = Store.shared.read(PairingFile.self, from: storeKey)
+    /// 清除指定槽位（另一个槽位保持不变），并重算当前生效文件。
+    func clear(slot: Slot) {
+        cachedSlots[slot] = nil
+        Store.shared.remove(slot.storeKey)
+        syncLegacy()
+    }
+
+    /// 清除全部配对文件（含老 key 与两个槽位）。
+    func clear() {
+        cachedSlots = [:]
+        for slot in Slot.allCases { Store.shared.remove(slot.storeKey) }
+        cachedLegacy = nil
+        Store.shared.remove(legacyKey)
+    }
+
+    private func syncLegacy() {
+        let preferred: Slot = prefersDirectLockdown ? .local : .remote
+        let chosen = cachedSlots[preferred] ?? cachedSlots[preferred == .local ? .remote : .local]
+        cachedLegacy = chosen
+        if let chosen {
+            Store.shared.write(chosen, to: legacyKey)
+        } else {
+            Store.shared.remove(legacyKey)
+        }
     }
 
     /// 「文件」App → SLtool 里丢进来的配对文件，启动时自动识别
     @discardableResult
     func adoptFromDocuments() -> PairingFile? {
-        if let current { return current }
+        if current != nil { return current }
 
         let docs = AppPaths.documents
         let files = (try? FileManager.default.contentsOfDirectory(at: docs,
@@ -129,10 +235,5 @@ final class PairingService {
             }
         }
         return nil
-    }
-
-    func clear() {
-        current = nil
-        Store.shared.remove(storeKey)
     }
 }

@@ -1067,6 +1067,9 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
  
             let path = "\(bundleDir)/app.ipa"
             var fileHandle: OpaquePointer? = nil
+            if self.useClassicDirectTunnel {
+                DeviceDirectTunnelConfig.shared.log("AFC 准备目录并打开文件 \(path)")
+            }
             verboseLog("[IdeviceGateway] sendIpaAfc() opening remote file: \(path)")
             let openErr = path.withCString { pathPtr in
                 afc_file_open(client, pathPtr, AfcFopenMode(rawValue: 4), &fileHandle) // WrOnly/Wr mode
@@ -1080,6 +1083,9 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             defer {
                 verboseLog("[IdeviceGateway] sendIpaAfc() closing remote file handle")
                 afc_file_close(fileHandle)
+            }
+            if self.useClassicDirectTunnel {
+                DeviceDirectTunnelConfig.shared.log("AFC 文件已打开，开始分片写入 \(ipaBytes.count / 1024) KB")
             }
  
             // 1 MiB 分片写：Rust AFC 内部也是按 1 MiB 拆包，单次 FFI 传整个 IPA
