@@ -85,8 +85,6 @@ final class TunnelConfig: @unchecked Sendable {
     var remoteServerIp = "127.0.0.1"
     var remoteReachable = false
     var useLocalVPN = true
-    /// 免回环本机转发桥端口；非 nil 时连接模式临时切到 .remoteServer(127.0.0.1)
-    var directBridgePort: UInt16?
 }
 
 /// 设备通道：启动 minimuxer、挂载 DDI、安装/卸载应用。
@@ -153,22 +151,7 @@ final class DeviceService: ObservableObject {
             activePairing = pairing.content
         }
 
-        guard settings.useLocalVPN || settings.useDirectLockdown else {
-            let text = "设备通道已关闭。请在「设置 → 连接与高级」打开「使用本机回环隧道」或「优先免回环直连」后重试"
-            state = .failed(text)
-            LogStore.shared.error("设备连接失败：\(text)")
-            throw SLToolError.deviceUnavailable(text)
-        }
-
         let startedAt = Date()
-        // 免回环直连只服务本机 lockdownd（62078），必须带 Classic 本机配对记录才能建会话；
-        // remotepairingd（49152）会立即重置来自本机自身地址的连接，所以 RPPairing-only 文件
-        // 不能用免回环直连，只能走本机回环隧道。
-        let directEligible = settings.useDirectLockdown && pairing.hasLockdownRecord
-        if settings.useDirectLockdown && !pairing.hasLockdownRecord {
-            LogStore.shared.warn("当前配对文件没有本机配对（lockdown）记录，免回环直连只服务本机 lockdownd（62078）；本次改用本机回环隧道")
-        }
-        let bridgeMode = directEligible
         var rpPort: UInt16 = MinimuxerConstants.remotePairingPort
         var discoveredRPPort: UInt16? = nil
         do {
@@ -176,35 +159,19 @@ final class DeviceService: ObservableObject {
             // 沿用旧的 8000ms 超时会让不可达地址空等 8 秒。
             Minimuxer.shared.set(MinimuxerParams(deviceProbeTimeout: settings.deviceProbeTimeout))
 
-            // 通道 1：免回环直连（Wi-Fi / 个人热点，无需 VPN），仅本机 lockdownd 62078。
-            // 每次都 forceRefresh 重验路由，Wi-Fi ↔ 热点切换后不会拿旧接口假成功。
-            let bridge: SLDirectLockdownBridge.Info?
-            if directEligible {
-                bridge = await SLDirectLockdownBridge.shared.startIfAvailable(forceRefresh: true)
-                if bridge == nil {
-                    LogStore.shared.warn("免回环直连当前不可用（需连接 Wi-Fi 或开启个人热点且配对文件带本机配对记录），本次改用本机回环隧道")
-                }
-            } else {
-                SLDirectLockdownBridge.shared.stop()
-                bridge = nil
-            }
-
             // iOS 的 remotepairingd 端口不固定：从 49152 起顺序分配，被其它服务占用时会顺延
             // （实测可见 55021 等）；连到被占用的 49152 会 TCP 成功但首包即 RST（errno 54）。
             // 先问 Bonjour 本机 _remotepairing._tcp，回环隧道用真实端口。
-            // 纯 Classic 走免回环桥时不依赖 remotepairingd 端口：跳过 0.3~2 秒的 Bonjour 查询。
-            if !directEligible || (bridge == nil && pairing.isRemote) {
-                discoveredRPPort = await SLNativeInstaller.discoverRemotePairingPort(timeout: 2.0)
-                rpPort = discoveredRPPort ?? MinimuxerConstants.remotePairingPort
-                if let discoveredRPPort {
-                    LogStore.shared.info("Bonjour 发现系统远程配对端口：\(discoveredRPPort)")
-                    Minimuxer.shared.set(MinimuxerParams(remotePairingPort: discoveredRPPort))
-                }
+            discoveredRPPort = await SLNativeInstaller.discoverRemotePairingPort(timeout: 2.0)
+            rpPort = discoveredRPPort ?? MinimuxerConstants.remotePairingPort
+            if let discoveredRPPort {
+                LogStore.shared.info("Bonjour 发现系统远程配对端口：\(discoveredRPPort)")
+                Minimuxer.shared.set(MinimuxerParams(remotePairingPort: discoveredRPPort))
             }
 
             let peer = settings.overrideTunnelPeerIP.isEmpty ? "10.7.0.1" : settings.overrideTunnelPeerIP
-            // 通道 2（或回退）：本机回环隧道。Bonjour 没发现时再做隧道端口扫描。
-            if pairing.isRemote, bridge == nil, discoveredRPPort == nil {
+            // Bonjour 没发现时再做隧道端口扫描。
+            if discoveredRPPort == nil {
                 if let found = await SLLoopbackTunnel.resolveRemotePairingPort(host: peer) {
                     rpPort = found
                 }
@@ -214,102 +181,29 @@ final class DeviceService: ObservableObject {
                 }
             }
 
-            if let bridge {
-                try preflightBridge(bridge)
-            } else {
-                if settings.useDirectLockdown {
-                    LogStore.shared.warn("免回环直连未命中，本次改用本机回环隧道")
-                }
-                try preflightTunnel(peer: peer, servicePort: pairing.isRemote ? rpPort : MinimuxerConstants.lockdowndPort)
-            }
+            try preflightTunnel(peer: peer, servicePort: rpPort)
 
-            // 通道或配对变化时重建已建立的 minimuxer 通道；
-            // 否则直接复用 .ready，避免每次刷新都重走 DDI 挂载。
-            if config.directBridgePort != bridge?.lockdownPort || config.useLocalVPN != (bridge == nil) {
-                didStart = false
-                state = .idle
-                self.udid = nil
-            }
+            // 配对未变化时直接复用 .ready，避免每次刷新都重走 DDI 挂载。
             if state == .ready, let udid {
                 await Minimuxer.shared.network.refreshEndpoint()
                 return udid
             }
             state = .connecting
-            await bind(settings: settings, bridge: bridge, rpPort: rpPort)
+            await bind(settings: settings, rpPort: rpPort)
 
-            do {
-                let udid = try await startCoreAndWait(pairing: pairing, bridge: bridge)
-                let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
-                let channel = bridge == nil ? "本机回环隧道" : "免回环直连（lockdownd 62078）"
-                LogStore.shared.info("设备连接成功（耗时 \(elapsed) 秒，通道 \(channel) · \(pairing.modeText)）")
-                return udid
-            } catch let directError {
-                guard bridge != nil else { throw directError }
-                // 之前跳过了 Bonjour（纯 Classic 直接走桥）；回退隧道若含远程配对记录，
-                // 现在才需要真实的 remotepairingd 端口。
-                if pairing.isRemote, discoveredRPPort == nil {
-                    let fallbackPeer = settings.overrideTunnelPeerIP.isEmpty ? "10.7.0.1" : settings.overrideTunnelPeerIP
-                    if let port = await SLNativeInstaller.discoverRemotePairingPort(timeout: 1.5) {
-                        rpPort = port
-                        LogStore.shared.info("Bonjour 发现系统远程配对端口：\(port)")
-                        Minimuxer.shared.set(MinimuxerParams(remotePairingPort: port))
-                    } else if let found = await SLLoopbackTunnel.resolveRemotePairingPort(host: fallbackPeer) {
-                        rpPort = found
-                        LogStore.shared.info("发现 remotepairingd 动态端口：\(found)")
-                        Minimuxer.shared.set(MinimuxerParams(remotePairingPort: found))
-                    }
-                }
-                // 免回环桥只走 lockdown；Classic 配对在 iOS 26.4+ 走本机回环隧道还要求
-                // ipsec/IKEv2，只有 utun 时回退必然撞 .invalidVPN，会把真正的失败原因盖掉。
-                let tunnelCanServeClassic = pairing.isRemote || SLLoopbackTunnel.hasIKEv2Interface()
-                guard tunnelCanServeClassic,
-                      SLLoopbackTunnel.hasUTunInterface(),
-                      SLLoopbackTunnel.isReachable(host: peer, port: MinimuxerConstants.lockdowndPort, timeoutMs: 600)
-                        || SLLoopbackTunnel.isReachable(host: peer, port: rpPort, timeoutMs: 600) else {
-                    throw directError
-                }
-                // 仅当本机回环隧道确实可用时才自动回退，避免把「免回环握手失败」误报成「没开 VPN」。
-                LogStore.shared.warn("免回环直连握手失败，自动回退本机回环隧道：\(directError.localizedDescription)")
-                SLDirectLockdownBridge.shared.stop()
-                didStart = false
-                state = .connecting
-                self.udid = nil
-                try? await Minimuxer.shared.core.stop()
-                try? await Minimuxer.shared.emproxy.stop()
-                await bind(settings: settings, bridge: nil, rpPort: rpPort)
-                do {
-                    let udid = try await startCoreAndWait(pairing: pairing, bridge: nil)
-                    let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
-                    LogStore.shared.info("设备连接成功（回退本机回环隧道，耗时 \(elapsed) 秒）")
-                    return udid
-                } catch let fallbackError {
-                    throw SLToolError.deviceUnavailable(
-                        "免回环直连失败：\(directError.localizedDescription)；回退本机回环隧道也失败：\(describe(fallbackError, remotePairing: pairing.isRemote))"
-                    )
-                }
-            }
+            let udid = try await startCoreAndWait(pairing: pairing)
+            let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
+            LogStore.shared.info("设备连接成功（耗时 \(elapsed) 秒，通道 本机回环隧道 · \(pairing.modeText)）")
+            return udid
         } catch {
             didStart = false
-            SLDirectLockdownBridge.shared.stop()
-            await bind(settings: settings, bridge: nil, rpPort: rpPort)
-            let text = describe(error, bridgeMode: bridgeMode, remotePairing: pairing.isRemote)
+            await bind(settings: settings, rpPort: rpPort)
+            let text = describe(error)
             state = .failed(text)
             let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
-            let channel = bridgeMode ? "免回环直连" : "本机回环隧道"
-            LogStore.shared.error("设备连接失败（耗时 \(elapsed) 秒，通道 \(channel)）：\(text)")
+            LogStore.shared.error("设备连接失败（耗时 \(elapsed) 秒，通道 本机回环隧道）：\(text)")
             throw SLToolError.deviceUnavailable(text)
         }
-    }
-
-    /// 免回环桥端口预检：只探测桥自己监听的 127.0.0.1 高位端口（沙盒允许）。
-    /// 桥只转发本机 lockdownd（62078），不再为 remotepairingd 建监听。
-    private func preflightBridge(_ bridge: SLDirectLockdownBridge.Info) throws {
-        guard SLLoopbackTunnel.isReachable(host: bridge.host, port: bridge.lockdownPort, timeoutMs: 800) else {
-            throw SLToolError.deviceUnavailable(
-                "免回环桥端口不可达（127.0.0.1:\(bridge.lockdownPort) → 62078）。请连接 Wi-Fi 或开启个人热点后重试"
-            )
-        }
-        LogStore.shared.info("免回环桥端口预检通过：\(bridge.lockdownPort) → 本机 62078（\(bridge.route.label)）")
     }
 
     /// 连接前快速判定本机回环隧道是否可用（不启动设备握手）。
@@ -322,8 +216,7 @@ final class DeviceService: ObservableObject {
         // 给两轮 800ms 探测，避免回环首次建连慢导致的假阴性。
         var reachable = false
         for _ in 0..<2 {
-            reachable = SLLoopbackTunnel.isReachable(host: peer, port: MinimuxerConstants.lockdowndPort, timeoutMs: 800)
-                || SLLoopbackTunnel.isReachable(host: peer, port: servicePort, timeoutMs: 800)
+            reachable = SLLoopbackTunnel.isReachable(host: peer, port: servicePort, timeoutMs: 800)
             if reachable { break }
         }
         guard reachable else {
@@ -334,35 +227,25 @@ final class DeviceService: ObservableObject {
         LogStore.shared.info("本机回环隧道预检通过：\(peer):\(servicePort)")
     }
 
-    /// 免回环桥只转发本机 lockdownd（62078），必须按 Classic lockdown 记录建会话；
-    /// 走回环隧道时按配对文件模式选择（合并文件优先远程配对）。
-    private func preferredProtocol(pairing: PairingFile, bridge: SLDirectLockdownBridge.Info?) -> PairingProtocol {
-        if bridge != nil { return .lockdown }
-        return pairing.isRemote ? .rppairing : .lockdown
-    }
-
     /// 启动 minimuxer 核心、等待就绪并挂载 DDI。
-    private func startCoreAndWait(pairing: PairingFile, bridge: SLDirectLockdownBridge.Info?) async throws -> String {
-        let preferred = preferredProtocol(pairing: pairing, bridge: bridge)
+    private func startCoreAndWait(pairing: PairingFile) async throws -> String {
         if !didStart {
             // 之前可能已启动过（换配对 / 退出登录后再连），先彻底停掉再重建
             try? await Minimuxer.shared.core.stop()
             try? await Minimuxer.shared.emproxy.stop()
 
-            let channel = bridge == nil ? "本机回环隧道" : "免回环直连（lockdownd 62078）"
-            LogStore.shared.info("启动设备通道…（\(channel) · \(preferred.rawValue) · \(pairing.modeText)）")
+            LogStore.shared.info("启动设备通道…（本机回环隧道 · rppairing · \(pairing.modeText)）")
             do {
                 try await Minimuxer.shared.core.start(pairingFile: pairing.content,
                                                       mountPath: AppPaths.documents.path,
-                                                      preferred: preferred)
+                                                      preferred: .rppairing)
             } catch {
                 // 远程配对偶发握手失败，等一秒重试一次（对应 SideStore 的 withRemotePairingRetry）
-                guard preferred == .rppairing else { throw error }
                 LogStore.shared.warn("远程配对握手失败，1.5 秒后重试：\(error.localizedDescription)")
                 try? await Task.sleep(nanoseconds: 1_500_000_000)
                 try await Minimuxer.shared.core.start(pairingFile: pairing.content,
                                                       mountPath: AppPaths.documents.path,
-                                                      preferred: preferred)
+                                                      preferred: .rppairing)
             }
             didStart = true
 
@@ -371,7 +254,7 @@ final class DeviceService: ObservableObject {
             await Minimuxer.shared.network.refreshEndpoint()
         }
 
-        try await waitUntilReady(bridgeMode: bridge != nil, remotePairing: pairing.isRemote)
+        try await waitUntilReady()
 
         let id = try await Minimuxer.shared.core.fetchUDID()
         try await Minimuxer.shared.core.mountDDI(docsPath: AppPaths.documents.path)
@@ -396,31 +279,8 @@ final class DeviceService: ObservableObject {
                     || text.localizedCaseInsensitiveContains("TimedOut") else { throw error }
             LogStore.shared.warn("IPA 上传中断（\(text)），重建设备通道后重试一次")
             _ = try await reconnectTunnel()
-            do {
-                try await Minimuxer.shared.core.sendIpaAfc(bundleId: bundleID, ipaBytes: ipaData)
-                LogStore.shared.info("重建通道后 IPA 上传成功")
-            } catch {
-                // Classic 免回环直连的 jktcp 软件 TCP 栈在大包长连接尾声仍可能重传耗尽；
-                // 若已导入远程配对文件，自动改用系统 remotepairingd 回环隧道完成本次安装，
-                // 不改动用户在「连接与高级」里的开关设置。
-                let retryText = error.localizedDescription
-                guard let remote = PairingService.shared.remotePairing,
-                      let baseSettings = lastSettings,
-                      retryText.localizedCaseInsensitiveContains("RwAfc")
-                          || retryText.localizedCaseInsensitiveContains("TimedOut") else { throw error }
-                LogStore.shared.warn("免回环直连大包上传再次中断（\(retryText)），自动改用远程配对 + 本机回环隧道重试（需已连接 LocalDevVPN）")
-                var fallbackSettings = baseSettings
-                fallbackSettings.useDirectLockdown = false
-                fallbackSettings.useLocalVPN = true
-                didStart = false
-                state = .idle
-                udid = nil
-                try? await Minimuxer.shared.core.stop()
-                try? await Minimuxer.shared.emproxy.stop()
-                _ = try await connect(pairing: remote, settings: fallbackSettings)
-                try await Minimuxer.shared.core.sendIpaAfc(bundleId: bundleID, ipaBytes: ipaData)
-                LogStore.shared.info("切换到本机回环隧道后 IPA 上传成功")
-            }
+            try await Minimuxer.shared.core.sendIpaAfc(bundleId: bundleID, ipaBytes: ipaData)
+            LogStore.shared.info("重建通道后 IPA 上传成功")
         }
         // 必须等 IPA 完整上传再让出前台。之前用固定 2.5 秒定时挂起：
         // 几十 MB 的包 AFC 上传常常超过 2.5 秒，App 在上传中途被冻住，
@@ -584,16 +444,14 @@ final class DeviceService: ObservableObject {
     }
 
     func reset() {
-        MinimuxerDirectConfig.shared.classicDirectEnabled = false
         state = .idle
         udid = nil
         didStart = false
         activePairing = nil
-        SLDirectLockdownBridge.shared.stop()
         restoreDefaultGatewayPorts()
     }
 
-    private func waitUntilReady(bridgeMode: Bool = false, remotePairing: Bool = false) async throws {
+    private func waitUntilReady() async throws {
         var lastError = "未知错误"
         for attempt in 0..<6 {
             // 关掉 minimuxer 内部的 withNetworkCheck：它只认 isWifiSatisfied（主路径是 WiFi），
@@ -607,7 +465,7 @@ final class DeviceService: ObservableObject {
             case .success(false):
                 lastError = "设备无响应"
             case .failure(let error):
-                lastError = describe(error, bridgeMode: bridgeMode, remotePairing: remotePairing)
+                lastError = describe(error)
                 // 终态错误多等也不会自愈，立刻失败，避免「测试连接」空转。
                 if case .noVPN = error {
                     throw SLToolError.deviceUnavailable(lastError)
@@ -616,9 +474,7 @@ final class DeviceService: ObservableObject {
                 // 留一轮给网络监听更新 endpoint 后立即给出明确提示。
                 if attempt >= 1, case .noDevice = error {
                     throw SLToolError.deviceUnavailable(
-                        config.directBridgePort == nil
-                            ? "找不到设备地址 · 请确认本机回环隧道已连上，且「覆盖隧道对端 IP」与隧道回环地址一致（默认 10.7.0.1）"
-                            : "免回环直连找不到设备端点 · 请确认已连接 Wi-Fi 或开启个人热点"
+                        "找不到设备地址 · 请确认本机回环隧道已连上，且「覆盖隧道对端 IP」与隧道回环地址一致（默认 10.7.0.1）"
                     )
                 }
                 if attempt >= 1, case .notReachable = error {
@@ -632,11 +488,8 @@ final class DeviceService: ObservableObject {
         throw SLToolError.deviceUnavailable(lastError)
     }
 
-    /// 桥关闭后必须把 gateway 的 lockdown/unknown/rppairing 端口恢复为系统默认，
-    /// 否则下一次隧道连接会继续去连已关闭的桥端口。
+    /// 把 gateway 的 unknown/rppairing 端口同步为当前发现的 remotepairingd 端口。
     private func restoreDefaultGatewayPorts(remotePairingPort: UInt16 = MinimuxerConstants.remotePairingPort) {
-        MinimuxerDirectConfig.shared.classicDirectEnabled = false
-        config.directBridgePort = nil
         config.useLocalVPN = true
         Minimuxer.shared.gateway.setPort(MinimuxerConstants.lockdowndPort, for: .lockdown)
         Minimuxer.shared.gateway.setPort(remotePairingPort, for: .unknown)
@@ -644,40 +497,15 @@ final class DeviceService: ObservableObject {
     }
 
     private func bind(settings: Settings,
-                      bridge: SLDirectLockdownBridge.Info?,
                       rpPort: UInt16 = MinimuxerConstants.remotePairingPort) async {
-        config.useLocalVPN = bridge == nil
+        config.useLocalVPN = true
         config.overrideTunnelPeerIp = settings.overrideTunnelPeerIP
 
         let directCfg = MinimuxerDirectConfig.shared
         directCfg.logger = { text in LogStore.shared.info("免回环隧道：\(text)") }
         directCfg.remotePairingPortCandidates = [rpPort, MinimuxerConstants.remotePairingPort]
-        directCfg.classicDirectEnabled = bridge != nil
-        let preferredRoute = bridge?.route
-        directCfg.socketDialer = { port in
-            // 统一经本机 127.0.0.1 回环代理：交给 Rust/tokio/jktcp 的是标准 IPv4 socket，
-            // 而不是 IPv4-mapped + IPV6_BOUND_IF=lo0 的非常规 fd（大块 AFC 上传会 TimedOut）。
-            if let fd = SLDirectLockdownBridge.shared.openProxiedConnection(to: port,
-                                                                           preferred: preferredRoute) {
-                return fd
-            }
-            MinimuxerDirectConfig.shared.log("端口 \(port) 免回环代理拨号失败")
-            return nil
-        }
-
-        if let bridge {
-            // 复用 minimuxer 既有的 .remoteServer 模式：endpoint 指向 127.0.0.1，
-            // 只把 lockdown 指向本机高位端口（桥转发到 62078）；remotepairingd 端口
-            // 保持默认，桥不服务 49152（它会重置来自本机自身地址的连接）。
-            config.remoteServerIp = bridge.host
-            config.directBridgePort = bridge.lockdownPort
-            Minimuxer.shared.gateway.setPort(bridge.lockdownPort, for: .lockdown)
-            Minimuxer.shared.gateway.setPort(rpPort, for: .rppairing)
-            Minimuxer.shared.gateway.setPort(rpPort, for: .unknown)
-        } else {
-            config.remoteServerIp = "127.0.0.1"
-            restoreDefaultGatewayPorts(remotePairingPort: rpPort)
-        }
+        config.remoteServerIp = "127.0.0.1"
+        restoreDefaultGatewayPorts(remotePairingPort: rpPort)
 
         let binding = ConnectionConfigBinding(
             setTunnelIfaceIp: { [config] value in config.tunnelIfaceIp = value },
@@ -689,15 +517,13 @@ final class DeviceService: ObservableObject {
             setRemoteReachable: { [config] value in config.remoteReachable = value },
             getOverrideTunnelPeerIp: { [config] in config.overrideTunnelPeerIp },
             setOverrideTunnelPeerReachable: { [config] value in config.overrideTunnelPeerReachable = value },
-            getConnectionMode: { [config] in
-                config.directBridgePort == nil && config.useLocalVPN ? .localVPN : .remoteServer
-            },
+            getConnectionMode: { [config] in config.useLocalVPN ? .localVPN : .remoteServer },
             resolveServicePort: nil
         )
         await Minimuxer.shared.core.bindConnectionConfig(binding)
     }
 
-    private func describe(_ error: Error, bridgeMode: Bool = false, remotePairing: Bool = false) -> String {
+    private func describe(_ error: Error) -> String {
         let raw: String
         if let minimuxerError = error as? MinimuxerError {
             raw = Minimuxer.shared.core.describeError(minimuxerError)
@@ -706,35 +532,21 @@ final class DeviceService: ObservableObject {
         }
 
         if raw.contains("NoVPN") || raw.localizedCaseInsensitiveContains("utun interface") {
-            return bridgeMode
-                ? "免回环直连握手失败：未检测到本机回环隧道（\(raw)）。请连接 Wi-Fi 或开启个人热点后重试"
-                : "没有检测到本机回环隧道（utun）。请打开 Clash Mi / Clash Meta 并启用 Loopback，或打开 LocalDevVPN 后重试"
+            return "没有检测到本机回环隧道（utun）。请打开 Clash Mi / Clash Meta 并启用 Loopback，或打开 LocalDevVPN 后重试"
         }
         if let minimuxerError = error as? MinimuxerError, case .invalidVPN = minimuxerError {
-            if bridgeMode {
-                return "免回环直连握手失败：\(raw)。请确认已连接 Wi-Fi 或开启个人热点，且配对文件带本机（Classic）配对记录"
-            }
-            if remotePairing {
-                // idevice 把隧道里的 Connection refused / reset 映射成 InvalidVPN，与 Classic/IKEv2 无关。
-                return "远程配对经本机回环隧道连接失败：\(raw)。请确认本机回环 VPN（Clash Mi Loopback / LocalDevVPN）已连接、「覆盖隧道对端 IP」正确（默认 10.7.0.1），且隧道转发了 remotepairingd 端口"
-            }
-            if raw.localizedCaseInsensitiveContains("ipsec")
-                || raw.localizedCaseInsensitiveContains("IKEv2") {
-                return "iOS 26.4+ 的本机配对（Classic）走回环隧道需要 IKEv2（LocalDevVPN）。本机配对建议直接开「优先免回环直连」（Wi-Fi / 个人热点下无需 VPN）；也可改用远程配对（RPPairing）+ 本机回环隧道"
-            }
-            return "本机回环隧道连接失败：\(raw)。请检查本机回环 VPN 连接状态与「覆盖隧道对端 IP」设置"
+            // idevice 把隧道里的 Connection refused / reset 映射成 InvalidVPN。
+            return "远程配对经本机回环隧道连接失败：\(raw)。请确认本机回环 VPN（Clash Mi Loopback / LocalDevVPN）已连接、「覆盖隧道对端 IP」正确（默认 10.7.0.1），且隧道转发了 remotepairingd 端口"
         }
         if let minimuxerError = error as? MinimuxerError, case .invalidPairing(let proto, let reason) = minimuxerError {
-            return "配对握手被拒绝（\(proto.rawValue)）：\(reason)。请检查配对文件是否与当前设备匹配、锁屏密码是否修改过"
+            return "配对握手被拒绝（\(proto.rawValue)）：\(reason)。请检查远程配对文件是否与当前设备匹配、锁屏密码是否修改过"
         }
         if raw.contains("DownloadImage") || raw.localizedCaseInsensitiveContains("Failed to download file") {
-            return "下载开发者磁盘镜像（DDI）失败，通常是访问 GitHub 受限。到「设置 → 连接与高级」把 DDI 镜像切成 ghproxy 或填自定义前缀后重试"
+            return "下载开发者磁盘镜像（DDI）失败，通常是访问 GitHub 受限。到「设置 → 安装 → 高级」把 DDI 镜像切成 ghproxy 或填自定义前缀后重试"
         }
         if raw.contains("NoDevice") || raw.localizedCaseInsensitiveContains("tunnel peer IP") {
             // 隧道其实已经建起来、但对端地址不对时也会报这个错。
-            return bridgeMode
-                ? "免回环直连找不到设备端点 · 请确认已连接 Wi-Fi 或开启个人热点"
-                : "找不到设备地址 · 确认本机回环隧道已连上，且「覆盖隧道对端 IP」与隧道回环地址一致（默认 10.7.0.1）"
+            return "找不到设备地址 · 确认本机回环隧道已连上，且「覆盖隧道对端 IP」与隧道回环地址一致（默认 10.7.0.1）"
         }
         return raw
     }

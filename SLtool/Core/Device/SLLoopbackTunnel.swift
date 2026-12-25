@@ -22,21 +22,6 @@ enum SLLoopbackTunnel {
         return false
     }
 
-    /// 系统里是否存在 ipsec 接口（IKEv2 内核 VPN）。
-    /// iOS 26.4+ 的 Classic 本机配对走本机回环隧道时必须有它，仅有 utun 不够。
-    static func hasIKEv2Interface() -> Bool {
-        var addrs: UnsafeMutablePointer<ifaddrs>?
-        guard getifaddrs(&addrs) == 0 else { return false }
-        defer { freeifaddrs(addrs) }
-        var cursor = addrs
-        while let current = cursor {
-            let name = String(cString: current.pointee.ifa_name)
-            if name.hasPrefix("ipsec") { return true }
-            cursor = current.pointee.ifa_next
-        }
-        return false
-    }
-
     /// 探测回环隧道对端端口是否打开。
     /// 超时给到 800ms，避免首次回环建连较慢造成假阴性。
     static func isReachable(host: String, port: UInt16, timeoutMs: Int = 800) -> Bool {

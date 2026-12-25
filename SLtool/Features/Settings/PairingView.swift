@@ -11,23 +11,16 @@ struct PairingView: View {
     @State private var error: String?
     @State private var message: String?
     @State private var saving = false
-    /// 清除确认（nil = 清除全部，具体槽位 = 只清除该份）
-    @State private var confirmClear: PairingService.Slot? = nil
-    @State private var confirmClearAll = false
+    @State private var confirmClear = false
 
     private var trimmed: String {
         pasted.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private var prefersDirect: Bool { model.settings.useDirectLockdown }
-    private var activeSlot: PairingService.Slot? { PairingService.shared.activeSlot }
-
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                autoMatchCard
-                slotCard(.local)
-                slotCard(.remote)
+                statusCard
                 importButtons
                 pasteCard
                 footerNote
@@ -46,60 +39,58 @@ struct PairingView: View {
             .ignoresSafeArea()
         }
         .overlay {
-            if let slot = confirmClear {
-                SLConfirmDialog(title: "清除\(slot.title)？",
-                                message: "只清除这一份配对文件，另一份不受影响。清除后如对应的通道需要它，请重新导入。",
+            if confirmClear {
+                SLConfirmDialog(title: "清除配对文件？",
+                                message: "清除后安装、刷新和续签都会失败，需要重新导入远程配对文件。退出登录不会删除它。",
                                 confirmTitle: "清除",
-                                confirmRole: .destructive) {
-                    PairingService.shared.clear(slot: slot)
-                    model.reloadPairing()
-                    message = "已清除\(slot.title)"
-                    error = nil
-                    confirmClear = nil
-                } onCancel: {
-                    confirmClear = nil
-                }
-            } else if confirmClearAll {
-                SLConfirmDialog(title: "清除全部配对文件？",
-                                message: "本机配对与远程配对都会清除，无法恢复；安装、刷新和续签都需要重新导入。退出登录不会删除它。",
-                                confirmTitle: "清除全部",
                                 confirmRole: .destructive) {
                     PairingService.shared.clear()
                     model.reloadPairing()
-                    message = "已清除全部配对文件，安装或刷新前需要重新导入"
+                    message = "已清除配对文件"
                     error = nil
-                    confirmClearAll = false
+                    confirmClear = false
                 } onCancel: {
-                    confirmClearAll = false
+                    confirmClear = false
                 }
             }
         }
     }
 
-    // MARK: - 自动匹配状态
+    // MARK: - 状态
 
-    private var autoMatchCard: some View {
+    private var statusCard: some View {
         SLCard {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
-                    Text("自动匹配")
+                    Text("远程配对文件")
                         .font(.system(size: 15, weight: .semibold))
                     Spacer()
-                    SLBadge(text: prefersDirect ? "优先免回环直连" : "使用本机回环隧道",
-                            color: theme.accent)
+                    if let file = model.pairing {
+                        SLBadge(text: "已导入", color: SLTheme.success)
+                    } else {
+                        SLBadge(text: "未导入", color: SLTheme.warning)
+                    }
                 }
 
-                if let slot = activeSlot, let file = model.pairing {
-                    Text("当前使用：\(slot.title) · \(file.modeText) · \(file.summary)")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(SLTheme.success)
-                    Text(prefersDirect
-                         ? "按「连接与高级」开关，优先使用本机配对文件；缺失时自动回退远程配对文件。"
-                         : "按「连接与高级」开关，优先使用远程配对文件；缺失时自动回退本机配对文件。")
+                if let file = model.pairing {
+                    Text(file.summary)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(.primary)
+                    Text("安装、刷新和续签将使用「远程配对 + 本机回环隧道」，需保持本机回环 VPN（LocalDevVPN / Clash Mi Loopback）已连接。")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+
+                    Button {
+                        confirmClear = true
+                    } label: {
+                        Text("清除配对文件")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(SLTheme.danger)
+                    }
+                    .buttonStyle(.plain)
                 } else {
-                    Text("还没有配对文件：安装、刷新和续签都会失败。分别导入本机配对与远程配对后，会按「连接与高级」的开关自动选择。")
+                    Text("还没有导入远程配对文件：安装、刷新和续签都会失败。可导入电脑导出的 RPPairing 文件，或在 iOS 27+ 设备上自助配对。")
                         .font(.system(size: 11.5))
                         .foregroundStyle(SLTheme.warning)
                         .fixedSize(horizontal: false, vertical: true)
@@ -109,7 +100,7 @@ struct PairingView: View {
                     AdvancedView().environmentObject(model)
                 } label: {
                     HStack(spacing: 6) {
-                        Text("前往「连接与高级」切换通道开关")
+                        Text("前往「连接」查看隧道设置")
                             .font(.system(size: 11, weight: .medium))
                         Image(systemName: "chevron.forward")
                             .font(.system(size: 9, weight: .semibold))
@@ -121,61 +112,11 @@ struct PairingView: View {
         }
     }
 
-    // MARK: - 双槽位卡片
-
-    private func slotCard(_ slot: PairingService.Slot) -> some View {
-        let file = PairingService.shared.pair(for: slot)
-        let isActive = activeSlot == slot && file != nil
-        return SLCard {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 8) {
-                    Image(systemName: slot == .local ? "iphone" : "wifi")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(theme.accent)
-                    Text(slot.title)
-                        .font(.system(size: 14, weight: .semibold))
-                    Spacer()
-                    if isActive {
-                        SLBadge(text: "自动使用中", color: SLTheme.success)
-                    } else if let file {
-                        SLBadge(text: file.modeText, color: theme.accent)
-                    } else {
-                        SLBadge(text: "未保存", color: SLTheme.warning)
-                    }
-                }
-
-                Text(slot.subtitle)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-
-                if let file {
-                    Text(file.summary)
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .foregroundStyle(.primary)
-                    HStack(spacing: 12) {
-                        Button {
-                            confirmClear = slot
-                        } label: {
-                            Text("清除此份")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(SLTheme.danger)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                } else {
-                    Text("未导入。导入时会自动识别类型并存入对应槽位，无需手动选择。")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.tertiary)
-                }
-            }
-        }
-    }
-
     // MARK: - 导入入口
 
     private var importButtons: some View {
         VStack(spacing: 10) {
-            SLPrimaryButton(title: "从文件导入（自动识别本机 / 远程）", systemImage: "doc.badge.plus") {
+            SLPrimaryButton(title: "从文件导入远程配对文件", systemImage: "doc.badge.plus") {
                 showImporter = true
             }
 
@@ -213,15 +154,6 @@ struct PairingView: View {
                 )
             }
             .buttonStyle(.plain)
-
-            if PairingService.shared.localPairing != nil || PairingService.shared.remotePairing != nil || model.pairing != nil {
-                Button(role: .destructive) {
-                    confirmClearAll = true
-                } label: {
-                    Text("清除全部配对文件")
-                        .font(.system(size: 13))
-                }
-            }
         }
     }
 
@@ -296,7 +228,7 @@ struct PairingView: View {
     }
 
     private var footerNote: some View {
-        Text("支持本机配对文件（Classic / lockdown）与远程配对文件（RPPairing），分别保存互不覆盖；若一份文件同时含两类记录，会同时写入两个槽位。保存后写入 App 私有目录，按「连接与高级」的通道开关自动匹配，重启 App 依然有效。若提示缺少字段，说明这份内容不完整，需要用电脑重新生成。")
+        Text("仅支持远程配对文件（RPPairing），保存后写入 App 私有目录，重启 App 依然有效；需配合「连接」页的本机回环隧道使用。若一份文件同时含远程与本机两类记录，只取其中的远程配对部分。若提示缺少字段，说明这份内容不完整，需要重新生成远程配对文件。")
             .font(.system(size: 11))
             .foregroundStyle(.secondary)
     }
@@ -304,13 +236,7 @@ struct PairingView: View {
     // MARK: - 动作
 
     private func importFeedback(_ imported: PairingFile) -> String {
-        let slots: [String] = {
-            var names: [String] = []
-            if imported.hasLockdownRecord { names.append(PairingService.Slot.local.title) }
-            if imported.hasRemoteRecord { names.append(PairingService.Slot.remote.title) }
-            return names
-        }()
-        return "已保存（\(slots.joined(separator: " + "))）· \(imported.summary)"
+        "已保存远程配对文件 · \(imported.summary)"
     }
 
     private func savePasted() {

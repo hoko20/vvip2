@@ -317,9 +317,8 @@ final class AppModel: ObservableObject {
             banner = "SLtool 已续签，有效期延长到 \(Self.dateText(record.expiresAt))"
         }
 
-        // 按「连接与高级」开关自动匹配本机 / 远程配对文件，再做 Documents 自动识别。
+        // 加载远程配对文件，未导入时再做 Documents 自动识别。
         PairingService.shared.reload()
-        PairingService.shared.prefersDirectLockdown = settings.useDirectLockdown
         if PairingService.shared.current == nil {
             PairingService.shared.adoptFromDocuments()
         }
@@ -490,18 +489,14 @@ final class AppModel: ObservableObject {
         embeddedProfileData()
     }
 
-    /// 导入/清除配对文件或切换通道开关后同步界面状态
+    /// 导入/清除配对文件后同步界面状态
     func reloadPairing() {
-        PairingService.shared.prefersDirectLockdown = settings.useDirectLockdown
         pairing = PairingService.shared.current
     }
 
     func saveSettings() {
         persist()
         applyDDIMirror()
-        // 通道开关变化后立刻按新开关自动匹配对应的配对文件
-        PairingService.shared.prefersDirectLockdown = settings.useDirectLockdown
-        pairing = PairingService.shared.current
     }
 
     /// minimuxer 的 DDI 下载地址在 UserDefaults 里可覆盖
@@ -1162,7 +1157,7 @@ final class AppModel: ObservableObject {
                 // 别再说一句"请先打开 VPN"让用户白折腾。
                 let hint = detail.contains("LocalDevVPN") || detail.contains("utun")
                     ? "确认 LocalDevVPN 隧道已连上后点「重试」"
-                    : "请到「设置 → 连接与高级」核对覆盖隧道 IP（默认 10.7.0.1），再点「重试」"
+                    : "请到「设置 → 连接」核对覆盖隧道对端 IP（默认 10.7.0.1），再点「重试」"
                 throw SLToolError.message("设备未连接：\(detail)。\(hint)")
             }
         }

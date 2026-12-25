@@ -240,11 +240,8 @@ struct Settings: Codable {
     var clientInfoSourceJSON: String = ""
     var xcodeVersion: String = "26.0 (26A242)"
     /// 是否启用本机回环隧道（Clash Mi / Clash Meta / LocalDevVPN）。
-    /// 与「优先免回环直连」互斥；默认开，老配置零回归。
+    /// iOS 26.4+ 设备通道固定走本机回环隧道；保留字段兼容老配置。
     var useLocalVPN: Bool = true
-    /// 优先免回环直连（Wi-Fi / 个人热点下无需 VPN，仅直连本机 lockdownd 62078，需本机配对记录）。
-    /// 默认关；探测或握手失败时若本机回环隧道可用则自动回退。
-    var useDirectLockdown: Bool = false
     /// DDI 下载镜像前缀（空 = 直连 GitHub）
     var ddiMirrorPrefix: String = ""
     /// 自身续签用的 IPA 下载地址（空 = 用当前包重新签名）
@@ -332,7 +329,6 @@ struct Settings: Codable {
         clientInfoSourceJSON = try c.decodeIfPresent(String.self, forKey: .clientInfoSourceJSON) ?? ""
         xcodeVersion = try c.decodeIfPresent(String.self, forKey: .xcodeVersion) ?? "26.0 (26A242)"
         useLocalVPN = try c.decodeIfPresent(Bool.self, forKey: .useLocalVPN) ?? true
-        useDirectLockdown = try c.decodeIfPresent(Bool.self, forKey: .useDirectLockdown) ?? false
         ddiMirrorPrefix = try c.decodeIfPresent(String.self, forKey: .ddiMirrorPrefix) ?? ""
         selfUpdateURL = try c.decodeIfPresent(String.self, forKey: .selfUpdateURL) ?? ""
         importUsesTeamID = try c.decodeIfPresent(Bool.self, forKey: .importUsesTeamID) ?? true

@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// 设置 →「安装」→「高级」：DDI 镜像、安装选项、Bundle ID 标识规则与自身续签。
-/// 从「连接与高级」拆出，让连接/隧道设置与安装设置各归其位。
+/// 从「连接」拆出，让连接/隧道设置与安装设置各归其位。
 struct InstallAdvancedView: View {
     @EnvironmentObject private var model: AppModel
 

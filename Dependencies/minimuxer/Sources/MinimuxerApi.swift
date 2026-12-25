@@ -14,7 +14,7 @@ public import DeviceGatewayAPI
 import IdeviceGateway
 import LibimobiledeviceGateway
 
-/// 供仅 `import Minimuxer` 的宿主模块直接配置免回环直连隧道与远程配对候选端口。
+/// 供仅 `import Minimuxer` 的宿主模块配置远程配对候选端口与隧道日志。
 public typealias MinimuxerDirectConfig = DeviceDirectTunnelConfig
 
 public enum MinimuxerComponent: String {

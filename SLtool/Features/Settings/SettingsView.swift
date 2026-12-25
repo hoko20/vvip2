@@ -144,8 +144,8 @@ struct SettingsView: View {
                 AdvancedView()
             } label: {
                 SLRow(icon: "gearshape.2.fill",
-                      title: "连接与高级",
-                      subtitle: "隧道、配对通道与连接诊断")
+                      title: "连接",
+                      subtitle: "本机回环隧道与连接诊断")
             }
         }
     }
@@ -164,7 +164,7 @@ struct SettingsView: View {
                       subtitle: "创建、导出与身份对齐")
             }
 
-            // 安装相关的高级选项从「连接与高级」拆出，归入安装区域：
+            // 安装相关的高级选项归入安装区域：
             // DDI 镜像、移除扩展、Bundle ID 规则与自身续签。
             NavigationLink {
                 InstallAdvancedView()

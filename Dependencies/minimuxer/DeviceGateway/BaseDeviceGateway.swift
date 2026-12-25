@@ -100,30 +100,15 @@ open class BaseDeviceGateway: @unchecked Sendable {
     }
 }
 
-/// 本机直连（免回环）隧道与远程配对端口回退配置。
+/// 远程配对隧道端口回退与日志配置。
 /// 放在 `DeviceGatewayAPI` 模块，供 `IdeviceGateway` 使用，并由宿主（SLtool）注入：
-/// - Classic（lockdownd）直连：宿主用绑定 `lo0` + 本机接口源地址的 socket 直接拨号任意设备端口，
-///   `IdeviceGateway` 借此建立 lockdownd 会话 + CoreDeviceProxy TCP adapter + RSD 隧道；
-/// - 远程配对隧道：提供候选端口列表，`ensureRPConnection` 在首选端口失败时自动换端口重试。
+/// 提供候选端口列表，`ensureRPConnection` 在首选端口失败时自动换端口重试。
 public final class DeviceDirectTunnelConfig: @unchecked Sendable {
     public static let shared = DeviceDirectTunnelConfig()
 
     private let lock = NSLock()
-    private var _classicDirectEnabled = false
-    private var _socketDialer: ((UInt16) -> Int32?)?
     private var _logger: ((String) -> Void)?
     private var _remotePairingPortCandidates: [UInt16] = []
-
-    public var classicDirectEnabled: Bool {
-        get { lock.lock(); defer { lock.unlock() }; return _classicDirectEnabled }
-        set { lock.lock(); _classicDirectEnabled = newValue; lock.unlock() }
-    }
-
-    /// 免回环直连任意端口，成功返回已连接 fd（所有权移交调用方），失败返回 nil。
-    public var socketDialer: ((UInt16) -> Int32?)? {
-        get { lock.lock(); defer { lock.unlock() }; return _socketDialer }
-        set { lock.lock(); _socketDialer = newValue; lock.unlock() }
-    }
 
     public var logger: ((String) -> Void)? {
         get { lock.lock(); defer { lock.unlock() }; return _logger }

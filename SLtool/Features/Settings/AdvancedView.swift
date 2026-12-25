@@ -1,5 +1,4 @@
 import SwiftUI
-import UIKit
 
 struct AdvancedView: View {
     @EnvironmentObject private var model: AppModel
@@ -7,21 +6,6 @@ struct AdvancedView: View {
     @State private var testing = false
     @State private var testResult: String?
     @State private var testOK = false
-    @State private var showLoopbackConf = false
-    @State private var copiedConf = false
-    @State private var probingDirect = false
-    @State private var directProbeResult: SLDirectLockdownTransport.ProbeResult?
-
-    private static let loopbackConf = """
-    [Interface]
-    PrivateKey = AIIeeUDvk3NeAFJ9BWCQvPJize/9WZibMnGJ/0rt5k4=
-    Address = 10.7.0.10/24
-
-    [Peer]
-    PublicKey = kHDoekeYhBvfW9a9UQ+UCmpbG423eejTjcjW+DT+JF0=
-    AllowedIPs = 10.7.0.1/32
-    Endpoint = 127.0.0.1:51820
-    """
 
     var body: some View {
         ScrollView {
@@ -32,7 +16,7 @@ struct AdvancedView: View {
             .padding(18)
         }
         .slPageBackground()
-        .navigationTitle("连接与高级")
+        .navigationTitle("连接")
         .navigationBarTitleDisplayMode(.inline)
     }
 
@@ -41,36 +25,15 @@ struct AdvancedView: View {
     private var tunnelCard: some View {
         SLCard {
             VStack(alignment: .leading, spacing: 14) {
-                Toggle(isOn: localVPNBinding) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("使用本机回环隧道")
-                            .font(.system(size: 14, weight: .semibold))
-                        Text("Wi-Fi 下续签、安装，需配合本机回环 VPN")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .tint(SLTheme.accent)
+                Text("本机回环隧道")
+                    .font(.system(size: 14, weight: .semibold))
+                Text("iOS 26.4+ 统一使用「远程配对 + 本机回环隧道」连接设备，Wi-Fi 下安装、刷新和续签前需打开本机回环 VPN。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
 
-                Toggle(isOn: directLockdownBinding) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("优先免回环直连（仅本机配对）")
-                            .font(.system(size: 14, weight: .semibold))
-                        Text("Wi-Fi / 个人热点下通过本机 lockdownd 建立直连隧道，无需 VPN；需本机（Classic）配对记录")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .tint(SLTheme.accent)
-
-                if model.settings.useDirectLockdown, let pairing = model.pairing, !pairing.hasLockdownRecord {
-                    Text("当前自动匹配到远程配对文件，免回环直连不会启用，将使用本机回环隧道；如需免回环直连，请在「配对文件」页导入本机配对文件")
-                        .font(.system(size: 10))
-                        .foregroundStyle(SLTheme.warning)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if !model.settings.useDirectLockdown, PairingService.shared.remotePairing == nil, model.pairing?.hasRemoteRecord == false {
-                    Text("当前自动匹配到本机配对文件；本机回环隧道需要远程配对文件，请在「配对文件」页导入")
+                if model.pairing == nil {
+                    Text("还没有导入远程配对文件，请先在「设置 → 配对文件」导入或自助配对。")
                         .font(.system(size: 10))
                         .foregroundStyle(SLTheme.warning)
                         .fixedSize(horizontal: false, vertical: true)
@@ -82,11 +45,9 @@ struct AdvancedView: View {
                         .foregroundStyle(.secondary)
                     supportLine("系统：iOS 26 / 27")
                     supportLine("网络：Wi-Fi、个人热点")
-                    supportLine("隧道：LocalDevVPN、Clash Mi / Clash Meta")
-                    supportLine("配对：iOS 26 导入配对文件；iOS 27 可在设备上自助配对")
-                    supportLine("「配对文件」页分别保存本机 / 远程两份，按本页开关自动匹配")
-                    supportLine("免回环直连只服务本机 lockdownd（62078），需本机配对；远程配对（RPPairing）请改用本机回环隧道")
-                    supportLine("iOS 26.4+ 大包安装推荐远程配对 + 本机回环隧道；免回环直连上传失败时会自动切换")
+                    supportLine("隧道：LocalDevVPN（WireGuard 内核）或 Clash Mi / Clash Meta 的 Loopback，二选一即可")
+                    supportLine("配对：远程配对（RPPairing）；iOS 26 导入配对文件，iOS 27 可在设备上自助配对")
+                    supportLine("配对文件只需一份，在「设置 → 配对文件」导入")
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -101,89 +62,6 @@ struct AdvancedView: View {
                 Text("默认 10.7.0.1，与隧道配置一致即可")
                     .font(.system(size: 10))
                     .foregroundStyle(.tertiary)
-
-                Divider()
-
-                Button {
-                    guard !probingDirect else { return }
-                    probingDirect = true
-                    directProbeResult = nil
-                    Task {
-                        let result = await SLDirectLockdownTransport.runProbe()
-                        directProbeResult = result
-                        probingDirect = false
-                        LogStore.shared.info("免回环直连探测：\(result.reachable ? "可用" : "不可用") · \(result.detail)")
-                        for line in result.attempts {
-                            LogStore.shared.info("  \(line)")
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        if probingDirect {
-                            ProgressView()
-                                .scaleEffect(0.7)
-                        }
-                        Image(systemName: "waveform.path.ecg")
-                        Text(probingDirect ? "检测中…" : "检测免回环直连 lockdownd（只读）")
-                    }
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(SLTheme.accent)
-                }
-                .buttonStyle(.plain)
-                .disabled(probingDirect)
-
-                if let directProbeResult {
-                    Text(directProbeResult.detail)
-                        .font(.system(size: 11))
-                        .foregroundStyle(directProbeResult.reachable ? SLTheme.accent : Color.secondary)
-                    Text("iOS \(directProbeResult.iosVersion) · 仅检测能力，不改变当前连接通道")
-                        .font(.system(size: 10))
-                        .foregroundStyle(.tertiary)
-                }
-
-                Divider()
-
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) { showLoopbackConf.toggle() }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "chevron.right")
-                            .rotationEffect(.degrees(showLoopbackConf ? 90 : 0))
-                        Text("Loopback.conf 配置内容")
-                        Spacer()
-                    }
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(SLTheme.accent)
-                }
-                .buttonStyle(.plain)
-
-                if showLoopbackConf {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(Self.loopbackConf)
-                            .font(.system(size: 10, design: .monospaced))
-                            .textSelection(.enabled)
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(SLTheme.background, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-
-                        HStack(spacing: 8) {
-                            Text("WireGuard 配置参考；SLtool 请用 Clash Mi / Clash Meta")
-                                .font(.system(size: 10))
-                                .foregroundStyle(.tertiary)
-                            Spacer()
-                            Button(copiedConf ? "已复制" : "复制") {
-                                UIPasteboard.general.string = Self.loopbackConf
-                                copiedConf = true
-                                Task {
-                                    try? await Task.sleep(nanoseconds: 1_500_000_000)
-                                    copiedConf = false
-                                }
-                            }
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(SLTheme.accent)
-                        }
-                    }
-                }
             }
         }
     }
@@ -195,27 +73,6 @@ struct AdvancedView: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    /// 两条通道互斥，且始终保留一条，避免误关后完全无法连接设备。
-    private var directLockdownBinding: Binding<Bool> {
-        Binding(get: { model.settings.useDirectLockdown },
-                set: { enabled in
-                    model.settings.useDirectLockdown = enabled
-                    model.settings.useLocalVPN = !enabled
-                    model.saveSettings()
-                    DeviceService.shared.reset()
-                })
-    }
-
-    private var localVPNBinding: Binding<Bool> {
-        Binding(get: { model.settings.useLocalVPN },
-                set: { enabled in
-                    model.settings.useLocalVPN = enabled
-                    model.settings.useDirectLockdown = !enabled
-                    model.saveSettings()
-                    DeviceService.shared.reset()
-                })
-    }
-
     // MARK: - 诊断
 
     private var diagnoseCard: some View {
@@ -223,7 +80,7 @@ struct AdvancedView: View {
             VStack(alignment: .leading, spacing: 10) {
                 Text("连接诊断")
                     .font(.system(size: 14, weight: .semibold))
-                Text("会按当前通道设置（免回环直连或本机回环隧道）连接设备并检查 DDI，失败原因直接显示在下面。")
+                Text("按当前设置通过本机回环隧道连接设备并检查 DDI，失败原因直接显示在下面。")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
 
@@ -289,7 +146,7 @@ struct AdvancedView: View {
 
         guard let pairing = model.pairing else {
             testOK = false
-            testResult = "还没有导入配对文件"
+            testResult = "还没有导入远程配对文件"
             return
         }
 
