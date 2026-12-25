@@ -1084,14 +1084,17 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
                 verboseLog("[IdeviceGateway] sendIpaAfc() closing remote file handle")
                 afc_file_close(fileHandle)
             }
+            // Classic 免回环自建 RSD 隧道底层是 jktcp 软件 TCP 栈
+            // （DEFAULT_SEND_WINDOW=1 MiB、MSS=1220、MAX_RETRIES=5、head-only 重传），
+            // 单个 1 MiB AFC 包会拆成 ~860 个在途段，只要丢段就极易重传耗尽报
+            // RwAfc: Socket(Kind(TimedOut))（实测首片仅发出约 349 KB 即中断）。
+            // Classic 通道降到 64 KiB/片（~54 段），远程配对走系统隧道保持 1 MiB 不变。
+            let chunkSize = self.useClassicDirectTunnel ? (64 << 10) : (1 << 20)
             if self.useClassicDirectTunnel {
-                DeviceDirectTunnelConfig.shared.log("AFC 文件已打开，开始分片写入 \(ipaBytes.count / 1024) KB")
+                DeviceDirectTunnelConfig.shared.log("AFC 文件已打开，开始分片写入 \(ipaBytes.count / 1024) KB（分片 \(chunkSize / 1024) KB）")
             }
  
-            // 1 MiB 分片写：Rust AFC 内部也是按 1 MiB 拆包，单次 FFI 传整个 IPA
-            // 会让 jktcp 软件 TCP 栈在长连接上堆积未确认段，重传耗尽后报
-            // RwAfc: Socket(Kind(TimedOut))。逐片写 + 每片等 AFC 应答形成背压。
-            let chunkSize = 1 << 20
+            // 分片写 + 每片等 AFC 状态应答形成背压，避免长连接堆积未确认段
             try ipaBytes.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
                 guard let baseAddress = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
                 var offset = 0
