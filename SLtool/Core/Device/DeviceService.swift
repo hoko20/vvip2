@@ -386,7 +386,19 @@ final class DeviceService: ObservableObject {
     ///   自身覆盖安装要用它在 installd 接管前让出前台；普通安装传 nil。
     func install(ipaData: Data, bundleID: String, onUploaded: (() -> Void)? = nil) async throws {
         LogStore.shared.info("上传 IPA（\(ipaData.count / 1024) KB）")
-        try await Minimuxer.shared.core.sendIpaAfc(bundleId: bundleID, ipaBytes: ipaData)
+        do {
+            try await Minimuxer.shared.core.sendIpaAfc(bundleId: bundleID, ipaBytes: ipaData)
+        } catch {
+            // 长距离 RSD 隧道上偶发 jktcp 段重传耗尽（RwAfc / TimedOut），
+            // 重建隧道后重试一次即可恢复；不重签、不重传整个流程。
+            let text = error.localizedDescription
+            guard text.localizedCaseInsensitiveContains("RwAfc")
+                    || text.localizedCaseInsensitiveContains("TimedOut") else { throw error }
+            LogStore.shared.warn("IPA 上传中断（\(text)），重建设备通道后重试一次")
+            _ = try await reconnectTunnel()
+            try await Minimuxer.shared.core.sendIpaAfc(bundleId: bundleID, ipaBytes: ipaData)
+            LogStore.shared.info("重建通道后 IPA 上传成功")
+        }
         // 必须等 IPA 完整上传再让出前台。之前用固定 2.5 秒定时挂起：
         // 几十 MB 的包 AFC 上传常常超过 2.5 秒，App 在上传中途被冻住，
         // installd 拿到不完整的包 → "This action could not be completed (-22410)"。

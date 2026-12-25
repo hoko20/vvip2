@@ -1082,18 +1082,28 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
                 afc_file_close(fileHandle)
             }
  
+            // 1 MiB 分片写：Rust AFC 内部也是按 1 MiB 拆包，单次 FFI 传整个 IPA
+            // 会让 jktcp 软件 TCP 栈在长连接上堆积未确认段，重传耗尽后报
+            // RwAfc: Socket(Kind(TimedOut))。逐片写 + 每片等 AFC 应答形成背压。
+            let chunkSize = 1 << 20
             try ipaBytes.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
-                if let baseAddress = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) {
-                    verboseLog("[IdeviceGateway] sendIpaAfc() writing data to AFC file")
-                    let writeErr = afc_file_write(fileHandle, baseAddress, ipaBytes.count)
+                guard let baseAddress = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                var offset = 0
+                while offset < ipaBytes.count {
+                    let n = min(chunkSize, ipaBytes.count - offset)
+                    let writeErr = afc_file_write(fileHandle, baseAddress + offset, n)
                     if let writeErr = writeErr {
                         let msg = self.getErrorMessage(from: writeErr)
-                        debugLog("[IdeviceGateway] sendIpaAfc() afc_file_write failed: \(msg)")
+                        debugLog("[IdeviceGateway] sendIpaAfc() afc_file_write failed at \(offset)/\(ipaBytes.count): \(msg)")
                         defer { idevice_error_free(writeErr) }
-                        throw IdeviceGatewayError(.serviceError, reason: "Failed to write to AFC file, error: (\(msg))")
+                        throw IdeviceGatewayError(.serviceError, reason: "Failed to write to AFC file at \(offset) KB, error: (\(msg))")
                     }
-                    debugLog("[IdeviceGateway] sendIpaAfc() afc_file_write succeeded")
+                    offset += n
+                    if offset == ipaBytes.count || offset % (8 << 20) == 0 {
+                        DeviceDirectTunnelConfig.shared.log("AFC 上传进度 \(offset / 1024)/\(ipaBytes.count / 1024) KB")
+                    }
                 }
+                debugLog("[IdeviceGateway] sendIpaAfc() afc_file_write succeeded")
             }
         }
     }
@@ -1185,14 +1195,19 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
 
                     let fileData = try Data(contentsOf: fileURL, options: .alwaysMapped)
                     if !fileData.isEmpty {
+                        let chunkSize = 1 << 20
                         try fileData.withUnsafeBytes { (buf: UnsafeRawBufferPointer) in
-                            if let baseAddress = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) {
-                                let writeErr = afc_file_write(fileHandle, baseAddress, fileData.count)
+                            guard let baseAddress = buf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                            var offset = 0
+                            while offset < fileData.count {
+                                let n = min(chunkSize, fileData.count - offset)
+                                let writeErr = afc_file_write(fileHandle, baseAddress + offset, n)
                                 if let writeErr = writeErr {
                                     let msg = self.getErrorMessage(from: writeErr)
                                     defer { idevice_error_free(writeErr) }
                                     throw IdeviceGatewayError(.serviceError, reason: "Failed to write to AFC file \(remoteItemPath): \(msg)")
                                 }
+                                offset += n
                             }
                         }
                     }
@@ -2831,8 +2846,12 @@ private final class ClassicDirectHeartbeatSession {
             wait = interval + 5
             condition.lock()
             answered += 1
+            let current = answered
             condition.broadcast()
             condition.unlock()
+            if current % 10 == 0 {
+                DeviceDirectTunnelConfig.shared.log("免回环心跳持续正常（已应答 \(current) 次）")
+            }
         }
     }
 }
