@@ -28,6 +28,9 @@ struct MyAppsView: View {
     @State private var pendingIPA: URL?
     @State private var pendingExtensionCount = 0
     @State private var pendingIsSelf = false
+    @State private var pendingSelfMissingLiveProcess = false
+    /// 从详情点「从 IPA 重装」时，选择器返回后仍走扩展选择弹窗，安装时再带上这个目标
+    @State private var pendingReplaceTarget: InstalledApp?
     @State private var showExtensionChoice = false
     @State private var showDeleteConfirm = false
     @State private var showConflictConfirm = false
@@ -119,22 +122,35 @@ struct MyAppsView: View {
                     // 三个等价选项：用纵向三按钮组件，文案完整可读；
                     // 之前是「两按钮确认框 + overlay 硬塞第三个」，第三个按钮压在卡片下方，
                     // 与圆角边框错位、层级也乱，视觉上就是布局不协调。
-                    SLImportChoiceDialog(title: "这个 IPA 包含 \(pendingExtensionCount) 个应用扩展",
-                                         message: pendingIsSelf
-                                            ? "这是 SLtool 自身安装包。应用扩展与本体共用同一个 App ID，不额外占用名额；移除后不能使用「在新窗口打开」多窗口功能，保留则功能完整。"
-                                            : "应用扩展与宿主共用同一个 App ID，不额外占用名额；移除后小组件、分享菜单这类功能会失效。",
-                                         primaryTitle: "移除扩展安装",
-                                         secondaryTitle: pendingIsSelf
-                                            ? "保留扩展（可用多窗口）"
-                                            : "保留扩展（功能完整）",
+                    SLImportChoiceDialog(title: pendingSelfMissingLiveProcess
+                                            ? "这个 SLtool IPA 不含多任务组件"
+                                            : "这个 IPA 包含 \(pendingExtensionCount) 个应用扩展",
+                                         message: pendingSelfMissingLiveProcess
+                                            ? "包内没有 LiveProcess.appex，安装后无法使用「在新窗口打开」多窗口功能。建议换用最新版 SLtool 安装包。"
+                                            : pendingIsSelf
+                                                ? "这是 SLtool 自身安装包。应用扩展与本体共用同一个 App ID，不额外占用名额；移除后不能使用「在新窗口打开」多窗口功能，保留则功能完整。"
+                                                : "应用扩展与宿主共用同一个 App ID，不额外占用名额；移除后小组件、分享菜单这类功能会失效。",
+                                         primaryTitle: pendingExtensionCount == 0
+                                            ? "继续安装"
+                                            : (pendingIsSelf ? "保留扩展（可用多窗口）" : "保留扩展（功能完整）"),
+                                         secondaryTitle: pendingExtensionCount == 0
+                                            ? "取消"
+                                            : "移除扩展安装",
                                          onPrimary: {
-                        if let url = pendingIPA { startInstall(url, strip: true) }
+                        if let url = pendingIPA { startInstall(url, strip: false) }
                         showExtensionChoice = false
                     }, onSecondary: {
-                        if let url = pendingIPA { startInstall(url, strip: false) }
+                        if pendingExtensionCount > 0, let url = pendingIPA {
+                            startInstall(url, strip: true)
+                        } else {
+                            pendingIPA = nil
+                            pendingReplaceTarget = nil
+                        }
                         showExtensionChoice = false
                     }, onCancel: {
                         pendingIPA = nil
+                        pendingSelfMissingLiveProcess = false
+                        pendingReplaceTarget = nil
                         showExtensionChoice = false
                     })
                 } else if showDeleteConfirm, let app = confirmDelete {
@@ -331,28 +347,36 @@ struct MyAppsView: View {
 
         sheet = .none
 
-        // 「从 IPA 重装」：同一个选择器，回来后走覆盖安装而不是新建一条记录
-        if let target = replaceTarget {
-            replaceTarget = nil
-            Task { try? await model.reinstallFromIPA(url, previous: target) }
-            return
-        }
+        // 「从 IPA 重装」也走同一个扩展选择弹窗，避免静默按默认开关剥掉扩展
+        pendingReplaceTarget = replaceTarget
+        replaceTarget = nil
 
         let count = InstallPipeline.extensionCount(inIPA: url)
-        if count > 0 {
+        let isSelf = InstallPipeline.isSelfIPA(inIPA: url)
+        let missingLiveProcess = isSelf && !InstallPipeline.hasLiveProcessExtension(inIPA: url)
+        if count > 0 || missingLiveProcess {
             pendingIPA = url
             pendingExtensionCount = count
-            // 自身包导入时弹窗额外提示「移除后不能用多窗口」；普通 IPA 保持原文案
-            pendingIsSelf = InstallPipeline.isSelfIPA(inIPA: url)
+            pendingIsSelf = isSelf
+            pendingSelfMissingLiveProcess = missingLiveProcess
             showExtensionChoice = true
         } else {
-            Task { try? await model.install(ipa: url) }
+            startInstall(url, strip: nil)
         }
     }
 
     private func startInstall(_ url: URL, strip: Bool?) {
         pendingIPA = nil
-        Task { try? await model.install(ipa: url, stripExtensionsOverride: strip) }
+        pendingSelfMissingLiveProcess = false
+        let target = pendingReplaceTarget
+        pendingReplaceTarget = nil
+        Task {
+            if let target {
+                try? await model.reinstallFromIPA(url, previous: target, stripExtensionsOverride: strip)
+            } else {
+                try? await model.install(ipa: url, stripExtensionsOverride: strip)
+            }
+        }
     }
 
     // MARK: - 顶部

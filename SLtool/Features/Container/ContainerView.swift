@@ -1187,7 +1187,7 @@ struct ContainerView: View {
             if primary {
                 toast = "当前安装包没有多任务组件，改用经典方式启动"
             } else {
-                presentError("当前安装包里没有多任务组件（PlugIns/LiveProcess.appex）。需要 0.6.89 及以后的版本，并且是用这个包重新安装过的。")
+                presentError("当前安装包缺少多任务组件，请重新安装 SLtool。")
             }
             return .fallback
         }

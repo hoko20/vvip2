@@ -81,14 +81,6 @@ struct PairingView: View {
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
 
-                    Button {
-                        confirmClear = true
-                    } label: {
-                        Text("清除配对文件")
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(SLTheme.danger)
-                    }
-                    .buttonStyle(.plain)
                 } else {
                     Text("还没有导入远程配对文件：安装、刷新和续签都会失败。可导入电脑导出的 RPPairing 文件，或在 iOS 27+ 设备上自助配对。")
                         .font(.system(size: 11.5))
@@ -96,18 +88,33 @@ struct PairingView: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
-                NavigationLink {
-                    AdvancedView().environmentObject(model)
-                } label: {
-                    HStack(spacing: 6) {
-                        Text("前往「连接」查看隧道设置")
-                            .font(.system(size: 11, weight: .medium))
-                        Image(systemName: "chevron.forward")
-                            .font(.system(size: 9, weight: .semibold))
+                HStack(spacing: 12) {
+                    NavigationLink {
+                        AdvancedView().environmentObject(model)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text("前往「连接」查看隧道设置")
+                                .font(.system(size: 11, weight: .medium))
+                            Image(systemName: "chevron.forward")
+                                .font(.system(size: 9, weight: .semibold))
+                        }
+                        .foregroundStyle(theme.accent)
                     }
-                    .foregroundStyle(theme.accent)
+                    .buttonStyle(.plain)
+
+                    Spacer(minLength: 8)
+
+                    if model.pairing != nil {
+                        Button {
+                            confirmClear = true
+                        } label: {
+                            Text("清除配对文件")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(SLTheme.danger)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .buttonStyle(.plain)
             }
         }
     }
@@ -126,8 +133,8 @@ struct PairingView: View {
                 OnDevicePairingView().environmentObject(model)
             } label: {
                 HStack(spacing: 12) {
-                    Image(systemName: "iphone.and.computer")
-                        .font(.system(size: 17, weight: .semibold))
+                    Image(systemName: "apple.logo")
+                        .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(theme.accent)
                         .frame(width: 38, height: 38)
                         .background(theme.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 11, style: .continuous))

@@ -778,6 +778,19 @@ final class InstallPipeline: ObservableObject {
         return set.count
     }
 
+    /// 判断 IPA 内是否包含多任务组件 PlugIns/LiveProcess.appex。
+    /// 自身包导入时用于区分「没有扩展」与「有扩展但缺多任务组件」。
+    nonisolated static func hasLiveProcessExtension(inIPA url: URL) -> Bool {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+
+        guard let archive = Archive(url: url, accessMode: .read) else { return false }
+        for entry in archive where entry.path.hasPrefix("Payload/") {
+            if entry.path.contains("PlugIns/LiveProcess.appex/") { return true }
+        }
+        return false
+    }
+
     /// 判断 bundle ID 是否为 SLtool 自身包。
     /// 三种写法都认：基础 ID、基础 ID.后缀（历史写法）、团队前缀.基础 ID。
     /// 与 validateSelfIPA 的 isSelfIdentifier 保持一致。

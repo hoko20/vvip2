@@ -502,7 +502,7 @@ final class DeviceService: ObservableObject {
         config.overrideTunnelPeerIp = settings.overrideTunnelPeerIP
 
         let directCfg = MinimuxerDirectConfig.shared
-        directCfg.logger = { text in LogStore.shared.info("免回环隧道：\(text)") }
+        directCfg.logger = { text in LogStore.shared.info("本机回环隧道：\(text)") }
         directCfg.remotePairingPortCandidates = [rpPort, MinimuxerConstants.remotePairingPort]
         config.remoteServerIp = "127.0.0.1"
         restoreDefaultGatewayPorts(remotePairingPort: rpPort)

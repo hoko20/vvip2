@@ -2235,12 +2235,17 @@ final class AppModel: ObservableObject {
             throw SLToolError.message("没有缓存的安装包，请用「从 IPA 重装」重新选择文件")
         }
         activeTask = InstallTask(kind: .reinstall(app), title: app.name, subtitle: "准备重装…")
+        var runSettings = settings
+        // 从缓存重装自身包时默认保留 LiveProcess.appex，避免多窗口无声丢失
+        if InstallPipeline.isSelfBundleID(app.bundleIdentifier) {
+            runSettings.stripExtensions = false
+        }
         do {
             let updated = try await runWithRenewedSession { account in
                 try await self.pipeline.refresh(app: app,
                                                 account: account,
                                                 pairing: pairing,
-                                                settings: self.settings,
+                                                settings: runSettings,
                                                 forceRenewProfiles: true,
                                                 reuseStaging: false)
             }
@@ -2254,8 +2259,10 @@ final class AppModel: ObservableObject {
     }
 
     /// 从本地 IPA 重装（替换同一 bundle id 的安装）。走完整安装流水线。
-    func reinstallFromIPA(_ url: URL, previous app: InstalledApp) async throws {
-        try await install(ipa: url)
+    func reinstallFromIPA(_ url: URL,
+                          previous app: InstalledApp,
+                          stripExtensionsOverride: Bool? = nil) async throws {
+        try await install(ipa: url, stripExtensionsOverride: stripExtensionsOverride)
         // 新包装的是另一个 bundle id 时，旧记录不该留下来变成"幽灵条目"
         if !installed.contains(where: { $0.bundleIdentifier == app.bundleIdentifier }) {
             removeRecord(app)
