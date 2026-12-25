@@ -37,8 +37,10 @@ struct PairingFile: Codable, Equatable {
         guard let data = content.data(using: .utf8),
               let raw = try? PropertyListSerialization.propertyList(from: data, format: nil),
               var plist = raw as? [String: Any] else { return nil }
-        plist["_remoteOK"] = remoteKeys.allSatisfy { plist[$0] != nil }
-        plist["_lockdownOK"] = lockdownKeys.allSatisfy { plist[$0] != nil }
+        let remoteOK = remoteKeys.allSatisfy { plist[$0] != nil }
+        let lockdownOK = lockdownKeys.allSatisfy { plist[$0] != nil }
+        plist["_remoteOK"] = remoteOK
+        plist["_lockdownOK"] = lockdownOK
         return plist
     }
 
