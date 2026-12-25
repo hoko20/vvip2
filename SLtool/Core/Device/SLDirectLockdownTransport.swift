@@ -211,7 +211,16 @@ enum SLDirectLockdownTransport {
         guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &soLen) == 0, soError == 0 else {
             return .failure(.failure("\(label): connect SO_ERROR=\(soError)"))
         }
+        // 移交给 idevice FFI 的 fd 必须是阻塞模式：Rust 侧按阻塞 socket 做同步读写，
+        // 非阻塞 fd 会让大块 AFC 写立即 EAGAIN 并拖到 TimedOut。
+        _ = fcntl(fd, F_SETFL, flags)
         return .success(())
+    }
+
+    /// 桥转发（poll + read/write）需要非阻塞 fd；FFI 拨号器保持默认阻塞。
+    static func setNonBlocking(_ fd: Int32) {
+        let flags = fcntl(fd, F_GETFL, 0)
+        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
     }
 
     /// 同步按顺序尝试所有接口，返回第一条成功建立 TCP 连接的路径（移交 fd 所有权）。

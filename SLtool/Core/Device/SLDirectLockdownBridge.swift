@@ -206,6 +206,7 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
             }
         case .success(let upstream):
             defer { _ = close(upstream.fd) }
+            SLDirectLockdownTransport.setNonBlocking(upstream.fd)
             let startedAt = Date()
             let stats = relay(clientFD: clientFD, upstreamFD: upstream.fd, generation: generation)
             let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
