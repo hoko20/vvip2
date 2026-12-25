@@ -90,7 +90,7 @@ struct AdvancedView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("优先免回环直连（仅本机配对）")
                             .font(.system(size: 14, weight: .semibold))
-                        Text("Wi-Fi / 个人热点下直连本机 lockdownd（62078），无需 VPN；配对文件需带本机（Classic）配对记录")
+                        Text("Wi-Fi / 个人热点下通过本机 lockdownd 建立直连隧道，无需 VPN；需本机（Classic）配对记录")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
@@ -99,13 +99,6 @@ struct AdvancedView: View {
 
                 if model.settings.useDirectLockdown, let pairing = model.pairing, !pairing.hasLockdownRecord {
                     Text("当前配对文件没有本机（Classic）配对记录，免回环直连不会启用，将自动改走本机回环隧道")
-                        .font(.system(size: 10))
-                        .foregroundStyle(SLTheme.danger)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-
-                if model.settings.useDirectLockdown, let pairing = model.pairing, pairing.hasLockdownRecord {
-                    Text("探测只验证本机 lockdownd（62078）可连；底层 idevice 引擎会把 Classic 配对固定拨向 127.0.0.1:62078，被系统以 EPERM 拒绝，实际会话暂不可建立。请用远程配对（RPPairing）+ 本机回环隧道")
                         .font(.system(size: 10))
                         .foregroundStyle(SLTheme.danger)
                         .fixedSize(horizontal: false, vertical: true)

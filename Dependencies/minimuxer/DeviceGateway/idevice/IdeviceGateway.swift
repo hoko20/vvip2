@@ -75,6 +75,12 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     private var pairingFile: OpaquePointer? = nil
     private var adapter: OpaquePointer? = nil
     private var handshake: OpaquePointer? = nil
+    private var directHeartbeatSession: ClassicDirectHeartbeatSession? = nil
+    private let classicDirectSetupLock = NSLock()
+
+    private var useClassicDirectTunnel: Bool {
+        DeviceDirectTunnelConfig.shared.classicDirectEnabled && pairingFileType == .lockdown
+    }
 
     public override init() {
         try! super.init()
@@ -109,6 +115,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
 
     public override func invalidateConnection() {
         debugLog("[IdeviceGateway] invalidateConnection() called - clearing stale adapter and handshake")
+        stopDirectHeartbeatSession()
         if let handshake = handshake {
             rsd_handshake_free(handshake)
             self.handshake = nil
@@ -117,6 +124,11 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             adapter_free(adapter)
             self.adapter = nil
         }
+    }
+
+    private func stopDirectHeartbeatSession() {
+        directHeartbeatSession?.stop()
+        directHeartbeatSession = nil
     }
 
     public override func stop() async throws {
@@ -257,49 +269,288 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         }
 
         let hostname = MinimuxerConstants.appName
-        var err: UnsafeMutablePointer<IdeviceFfiError>? = nil
-
-        let rpPort = getPort(for: .rppairing)
-        verboseLog("[IdeviceGateway] ensureRPConnection() calling tunnel_create_rppairing_with_options with deviceEndpointIp: \(deviceEndpointIp):\(rpPort)")
-        try hostname.withCString { hostPtr in
-            try withSockaddr(ip: deviceEndpointIp, port: rpPort) { sockaddrPtr, sockaddrLen in
-                err = tunnel_create_rppairing_with_options(
-                    sockaddrPtr,
-                    sockaddrLen,
-                    hostPtr,
-                    pairingFile,
-                    false,
-                    nil,
-                    nil,
-                    &adapter,
-                    &handshake
-                )
-            }
+        // 远程配对端口可能因 Bonjour 通告地址（Wi-Fi 接口）与回环 VPN 实际转发端口不一致而连错：
+        // 在首选端口（Bonjour / 配置端口）之外，依次回退尝试候选端口与默认 49152。
+        var ports: [UInt16] = [getPort(for: .rppairing)]
+        for candidate in DeviceDirectTunnelConfig.shared.remotePairingPortCandidates + [MinimuxerConstants.remotePairingPort]
+            where candidate != 0 && !ports.contains(candidate) {
+            ports.append(candidate)
         }
 
-        if let err = err {
-            let ffiErr = err.pointee
-            let code = ffiErr.code
-            let subCode = ffiErr.sub_code
-            var msg = ""
-            if let msgPtr = ffiErr.message {
-                msg = String(cString: msgPtr)
+        var lastFailure = ""
+        for rpPort in ports {
+            var localAdapter: OpaquePointer? = nil
+            var localHandshake: OpaquePointer? = nil
+            var err: UnsafeMutablePointer<IdeviceFfiError>? = nil
+
+            verboseLog("[IdeviceGateway] ensureRPConnection() calling tunnel_create_rppairing_with_options with deviceEndpointIp: \(deviceEndpointIp):\(rpPort)")
+            try hostname.withCString { hostPtr in
+                try withSockaddr(ip: deviceEndpointIp, port: rpPort) { sockaddrPtr, sockaddrLen in
+                    err = tunnel_create_rppairing_with_options(
+                        sockaddrPtr,
+                        sockaddrLen,
+                        hostPtr,
+                        pairingFile,
+                        false,
+                        nil,
+                        nil,
+                        &localAdapter,
+                        &localHandshake
+                    )
+                }
             }
-            debugLog("[IdeviceGateway] ensureRPConnection() tunnel_create_rppairing failed with code: \(code), subCode: \(subCode), message: \(msg)")
-            defer { idevice_error_free(err) }
-            
-            if isPairingError(err) {
-                let reason = "Handshake failed: \(msg.isEmpty ? "Unknown FFI error" : msg)"
-                let error = IdeviceGatewayError(.invalidPairingFile, reason: reason)
-                lastError = error
-                throw error
-            } else {
-                let error = IdeviceGatewayError(.connectionFailed, reason: msg.isEmpty ? "Tunnel creation failed" : msg)
-                lastError = error
-                throw error
+
+            if let err = err {
+                let code = err.pointee.code
+                let subCode = err.pointee.sub_code
+                let pairingFailure = isPairingError(err)
+                let msg = getErrorMessage(from: err)
+                debugLog("[IdeviceGateway] ensureRPConnection() port \(rpPort) failed with code: \(code), subCode: \(subCode), message: \(msg)")
+                idevice_error_free(err)
+                // 若某次尝试已写出半初始化句柄则释放，避免泄漏。
+                if let localHandshake { rsd_handshake_free(localHandshake) }
+                if let localAdapter { adapter_free(localAdapter) }
+
+                lastFailure = "\(rpPort): \(msg)"
+                if pairingFailure {
+                    let reason = "Handshake failed: \(msg.isEmpty ? "Unknown FFI error" : msg)"
+                    let error = IdeviceGatewayError(.invalidPairingFile, reason: reason)
+                    lastError = error
+                    throw error
+                }
+                continue
             }
+
+            guard let readyAdapter = localAdapter, let readyHandshake = localHandshake else {
+                lastFailure = "\(rpPort): 隧道返回空句柄"
+                if let localHandshake { rsd_handshake_free(localHandshake) }
+                if let localAdapter { adapter_free(localAdapter) }
+                continue
+            }
+
+            // setPort 会触发 invalidateConnection()，必须在给 adapter/handshake 赋值之前调用。
+            if rpPort != getPort(for: .rppairing) {
+                setPort(rpPort, for: .rppairing)
+            }
+            adapter = readyAdapter
+            handshake = readyHandshake
+            DeviceDirectTunnelConfig.shared.log("远程配对隧道已连接（端口 \(rpPort)）")
+            debugLog("[IdeviceGateway] ensureRPConnection() tunnel_create_rppairing succeeded on port \(rpPort)")
+            return
         }
-        debugLog("[IdeviceGateway] ensureRPConnection() tunnel_create_rppairing succeeded, adapter: \(String(describing: adapter)), handshake: \(String(describing: handshake))")
+
+        let reason = "远程配对隧道连接失败（已尝试端口 \(ports.map { String($0) }.joined(separator: "/"))）：\(lastFailure)"
+        let error = IdeviceGatewayError(.connectionFailed, reason: reason)
+        lastError = error
+        throw error
+    }
+
+    // MARK: - Classic Direct CoreDeviceProxy Tunnel (免回环直连)
+
+    private func ensureSessionTunnel() throws {
+        if useClassicDirectTunnel {
+            try ensureClassicDirectTunnel()
+        } else {
+            try ensureRPConnection()
+        }
+    }
+
+    /// Classic（lockdown）配对下不走 `TcpProvider`（它会丢弃 sockaddr 端口并让
+    /// `lockdownd_connect` 硬编码拨 `62078`，最终撞 `127.0.0.1:62078` 沙盒 EPERM）。
+    /// 改为用宿主注入的免回环 socket 拨号器直接连 62078 和各服务端口，建立：
+    /// lockdownd 会话 -> heartbeat 心跳应答 -> CoreDeviceProxy -> TCP adapter -> RSD 握手。
+    /// 之后所有 lockdownd / image_mounter / afc / instproxy / misagent 均通过
+    /// `performWithService`（`*_connect_rsd`）走这条隧道。
+    private func ensureClassicDirectTunnel() throws {
+        classicDirectSetupLock.lock()
+        defer { classicDirectSetupLock.unlock() }
+
+        if adapter != nil && handshake != nil {
+            return
+        }
+
+        let cfg = DeviceDirectTunnelConfig.shared
+        guard let dialer = cfg.socketDialer else {
+            throw IdeviceGatewayError(.notInitialized, reason: "Classic 免回环拨号器未配置")
+        }
+        guard let lockPairingFile = pairingFile else {
+            throw IdeviceGatewayError(.notInitialized, reason: "lockdown pairingFile 为空")
+        }
+
+        // 清理旧句柄与旧心跳，避免新心跳把旧隧道挂断时产生竞争。
+        stopDirectHeartbeatSession()
+        if let oldHandshake = handshake {
+            rsd_handshake_free(oldHandshake)
+            handshake = nil
+        }
+        if let oldAdapter = adapter {
+            adapter_free(oldAdapter)
+            adapter = nil
+        }
+
+        let label = MinimuxerConstants.appName
+
+        func ideviceFromFD(_ fd: Int32) throws -> OpaquePointer {
+            var dev: OpaquePointer? = nil
+            // idevice_from_fd 内部 dup(fd)，因此这里可以立即 close 自己持有的 fd。
+            let err = label.withCString { cLabel in
+                idevice_from_fd(fd, cLabel, &dev)
+            }
+            _ = close(fd)
+            if let err = err {
+                let msg = getErrorMessage(from: err)
+                safeFreeError(err)
+                throw IdeviceGatewayError(.connectionFailed, reason: "idevice_from_fd 失败：\(msg)")
+            }
+            guard let dev = dev else {
+                throw IdeviceGatewayError(.connectionFailed, reason: "idevice_from_fd 返回空句柄")
+            }
+            return dev
+        }
+
+        guard let ldFD = dialer(MinimuxerConstants.lockdowndPort) else {
+            throw IdeviceGatewayError(.connectionFailed, reason: "免回环连接本机 lockdownd（62078）失败，请确认已连接 Wi-Fi 或开启个人热点")
+        }
+        let ldDev = try ideviceFromFD(ldFD)
+
+        var ldClientOpt: OpaquePointer? = nil
+        // lockdownd_new 内部接管 ldDev（Box::from_raw），无论成败都不再由这里释放。
+        let newLDEr = lockdownd_new(ldDev, &ldClientOpt)
+        if let newLDEr = newLDEr {
+            let msg = getErrorMessage(from: newLDEr)
+            safeFreeError(newLDEr)
+            throw IdeviceGatewayError(.connectionFailed, reason: "lockdownd_new 失败：\(msg)")
+        }
+        guard let lockClient = ldClientOpt else {
+            throw IdeviceGatewayError(.connectionFailed, reason: "lockdownd 客户端句柄为空")
+        }
+        defer { lockdownd_client_free(lockClient) }
+
+        if let sessionErr = lockdownd_start_session(lockClient, lockPairingFile) {
+            let msg = getErrorMessage(from: sessionErr)
+            safeFreeError(sessionErr)
+            throw IdeviceGatewayError(.invalidPairingFile, reason: "lockdownd 会话启动被拒绝（本机配对记录无效或已失效）：\(msg)")
+        }
+
+        // 已启动会话的 lockdown 上启动任意服务，并通过免回环 socket 连到设备给定的服务端口。
+        func startService(_ serviceName: String) throws -> OpaquePointer {
+            var port: UInt16 = 0
+            var usesSSL = false
+            let svcErr = serviceName.withCString { cName in
+                lockdownd_start_service(lockClient, cName, &port, &usesSSL)
+            }
+            if let svcErr = svcErr {
+                let msg = getErrorMessage(from: svcErr)
+                safeFreeError(svcErr)
+                throw IdeviceGatewayError(.serviceError, reason: "启动 \(serviceName) 失败：\(msg)")
+            }
+            guard port != 0 else {
+                throw IdeviceGatewayError(.serviceError, reason: "\(serviceName) 返回端口 0")
+            }
+            guard let sfd = dialer(port) else {
+                throw IdeviceGatewayError(.connectionFailed, reason: "\(serviceName) 端口 \(port) 免回环连接失败")
+            }
+            let sdev = try ideviceFromFD(sfd)
+            if usesSSL {
+                if let tlsErr = ideviceStartSessionSafe(sdev, lockPairingFile) {
+                    idevice_free(sdev)
+                    throw tlsErr
+                }
+            }
+            return sdev
+        }
+
+        // 1. 心跳（iOS 无心跳会在数秒内关闭隧道）。失败不阻断，后续 CoreDeviceProxy 仍会尝试。
+        do {
+            let hbDev = try startService("com.apple.mobile.heartbeat")
+            var hbClientOpt: OpaquePointer? = nil
+            // heartbeat_new 内部接管 hbDev 所有权。
+            let hbErr = heartbeat_new(hbDev, &hbClientOpt)
+            if let hbErr = hbErr {
+                let msg = getErrorMessage(from: hbErr)
+                safeFreeError(hbErr)
+                cfg.log("免回环心跳客户端创建失败（继续尝试隧道）：\(msg)")
+            } else if let hbClient = hbClientOpt {
+                let hbSession = ClassicDirectHeartbeatSession(client: hbClient)
+                let answered = hbSession.waitUntilAnswered(timeout: 5)
+                directHeartbeatSession = hbSession
+                cfg.log(answered ? "免回环心跳已应答" : "免回环心跳 5 秒内未收到 Marco，继续建立隧道")
+            }
+        } catch {
+            cfg.log("免回环心跳未启动（继续尝试隧道）：\(error.localizedDescription)")
+        }
+
+        // 2. CoreDeviceProxy 服务 -> RSD 端口 -> TCP adapter -> RSD 握手。
+        let proxyDev = try startService("com.apple.internal.devicecompute.CoreDeviceProxy")
+        var proxyOpt: OpaquePointer? = nil
+        // core_device_proxy_new 内部接管 proxyDev 所有权。
+        let proxyErr = core_device_proxy_new(proxyDev, &proxyOpt)
+        if let proxyErr = proxyErr {
+            let msg = getErrorMessage(from: proxyErr)
+            safeFreeError(proxyErr)
+            throw IdeviceGatewayError(.connectionFailed, reason: "CoreDeviceProxy 连接失败：\(msg)")
+        }
+        guard let proxyHandle = proxyOpt else {
+            throw IdeviceGatewayError(.connectionFailed, reason: "CoreDeviceProxy 句柄为空")
+        }
+        var proxyOwned = true
+        defer { if proxyOwned { core_device_proxy_free(proxyHandle) } }
+
+        var rsdPort: UInt16 = 0
+        if let portErr = core_device_proxy_get_server_rsd_port(proxyHandle, &rsdPort) {
+            let msg = getErrorMessage(from: portErr)
+            safeFreeError(portErr)
+            throw IdeviceGatewayError(.connectionFailed, reason: "读取 CoreDeviceProxy RSD 端口失败：\(msg)")
+        }
+
+        var newAdapterOpt: OpaquePointer? = nil
+        let adapterErr = core_device_proxy_create_tcp_adapter(proxyHandle, &newAdapterOpt)
+        // create_tcp_adapter 内部 Box::from_raw(handle) 接管 proxyHandle，不再 free。
+        proxyOwned = false
+        if let adapterErr = adapterErr {
+            let msg = getErrorMessage(from: adapterErr)
+            safeFreeError(adapterErr)
+            throw IdeviceGatewayError(.connectionFailed, reason: "CoreDeviceProxy adapter 创建失败：\(msg)")
+        }
+        guard let tunnelAdapter = newAdapterOpt else {
+            throw IdeviceGatewayError(.connectionFailed, reason: "TCP adapter 句柄为空")
+        }
+        var adapterOwned = true
+        defer { if adapterOwned { adapter_free(tunnelAdapter) } }
+
+        var streamOpt: OpaquePointer? = nil
+        if let streamErr = adapter_connect(tunnelAdapter, rsdPort, &streamOpt) {
+            let msg = getErrorMessage(from: streamErr)
+            safeFreeError(streamErr)
+            throw IdeviceGatewayError(.connectionFailed, reason: "RSD 流连接失败：\(msg)")
+        }
+        guard let rsdStream = streamOpt else {
+            throw IdeviceGatewayError(.connectionFailed, reason: "RSD 流句柄为空")
+        }
+
+        var newHandshakeOpt: OpaquePointer? = nil
+        // rsd_handshake_new 内部 Box::from_raw(socket) 接管 stream 所有权，不再另行释放。
+        let hsErr = rsd_handshake_new(rsdStream, &newHandshakeOpt)
+        if let hsErr = hsErr {
+            let msg = getErrorMessage(from: hsErr)
+            safeFreeError(hsErr)
+            throw IdeviceGatewayError(.connectionFailed, reason: "RSD 握手失败：\(msg)")
+        }
+        guard let tunnelHandshake = newHandshakeOpt else {
+            throw IdeviceGatewayError(.connectionFailed, reason: "RSD 握手句柄为空")
+        }
+
+        adapter = tunnelAdapter
+        handshake = tunnelHandshake
+        adapterOwned = false
+        cfg.log("Classic 免回环 CoreDevice 隧道建立成功（RSD 端口 \(rsdPort)）")
+    }
+
+    private func ideviceStartSessionSafe(_ device: OpaquePointer, _ pf: OpaquePointer) -> IdeviceGatewayError? {
+        guard let err = idevice_start_session(device, pf, false) else { return nil }
+        let msg = getErrorMessage(from: err)
+        safeFreeError(err)
+        return IdeviceGatewayError(.serviceError, reason: "服务 TLS 握手失败：\(msg)")
     }
 
     private enum PairingErrorCode: Int32 {
@@ -317,11 +568,16 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         
         if let msgPtr = err.pointee.message {
             let msg = String(cString: msgPtr).lowercased()
-            if msg.contains("invalidconf")      || 
-               msg.contains("pairing")          || 
-               msg.contains("handshake")        ||
-               msg.contains("bad_certificate")  || 
-               msg.contains("certificate_unknown") 
+            if msg.contains("connection reset") || msg.contains("connection refused")
+                || msg.contains("broken pipe") || msg.contains("timed out")
+                || msg.contains("operation timed out") || msg.contains("early eof") {
+                return false
+            }
+            if msg.contains("invalidconf")      ||
+               msg.contains("invalidhostid")     ||
+               msg.contains("pairing rejected")  ||
+               msg.contains("bad_certificate")  ||
+               msg.contains("certificate_unknown")
             {
                 return true
             }
@@ -336,7 +592,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         action: (OpaquePointer) throws -> T
     ) throws -> T {
         debugLog("[IdeviceGateway] performWithService(\(serviceName)) started")
-        try ensureRPConnection()
+        try ensureSessionTunnel()
         var client: OpaquePointer? = nil
         var err = connect(adapter, handshake, &client)
         if let firstErr = err {
@@ -355,7 +611,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             // Retry once with a fresh connection tunnel
             debugLog("[IdeviceGateway] performWithService(\(serviceName)) retrying with fresh connection...")
             do {
-                try ensureRPConnection()
+                try ensureSessionTunnel()
                 err = connect(adapter, handshake, &client)
             } catch let gwErr as IdeviceGatewayError {
                 lastError = gwErr
@@ -631,7 +887,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         action: (OpaquePointer) throws -> T
     ) throws -> T {
         debugLog("[IdeviceGateway] performWithEitherService(\(serviceName)) started, mode = .\(pairingFileType)")
-        if pairingFileType == .rppairing {
+        if pairingFileType == .rppairing || useClassicDirectTunnel {
             return try performWithService(connect: connectRP, cleanup: cleanup, serviceName: serviceName, action: action)
         } else {
             return try performWithTcpService(connect: connectLockdown, cleanup: cleanup, serviceName: serviceName, action: action)
@@ -661,7 +917,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
             cleanup: lockdownd_client_free,
             serviceName: "lockdownd"
         ) { client in
-            if self.pairingFileType == .lockdown, let pairingFileData = self.pairingFileData {
+            if self.pairingFileType == .lockdown, !self.useClassicDirectTunnel, let pairingFileData = self.pairingFileData {
                 var pf: OpaquePointer? = nil
                 let parseErr = pairingFileData.withUnsafeBytes { buf in
                     idevice_pairing_file_from_bytes(buf.baseAddress?.assumingMemoryBound(to: UInt8.self), UInt(pairingFileData.count), &pf)
@@ -1233,7 +1489,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         debugLog("[IdeviceGateway] debugApp() called, appId: \(appId), mode: .\(pairingFileType)")
         try verifyInitialized()
 
-        if pairingFileType == .lockdown {
+        if pairingFileType == .lockdown && !useClassicDirectTunnel {
             verboseLog("[IdeviceGateway] debugApp() attempting legacy lockdownd debugserver via launchAppPre17")
             try launchAppPre17(appId: appId)
         } else {
@@ -1272,7 +1528,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
     private func syncDebugProcess(pid: UInt32) throws {
         debugLog("[IdeviceGateway] debugProcess() called, pid: \(pid), mode: .\(pairingFileType)")
         try verifyInitialized()
-        if pairingFileType == .rppairing {
+        if pairingFileType == .rppairing || useClassicDirectTunnel {
             try performWithService(
                 connect: debug_proxy_connect_rsd,
                 cleanup: debug_proxy_free,
@@ -1377,7 +1633,7 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
         debugLog("[IdeviceGateway] mountPersonalizedDdi() called, image size: \(image.count), trustcache size: \(trustcache.count), manifest size: \(manifest.count)")
         try verifyInitialized()
 
-        if pairingFileType == .rppairing {
+        if pairingFileType == .rppairing || useClassicDirectTunnel {
             try mountPersonalizedDdiRsd(image: image, trustcache: trustcache, manifest: manifest)
             return
         }
@@ -2499,6 +2755,84 @@ extension IdeviceGateway {
             )
             runner.start()
             return runner
+        }
+    }
+}
+
+
+/// Classic 免回环隧道的独立心跳应答器（Marco / Polo 协议）：
+/// `heartbeat_get_marco` 阻塞收 Marco，`heartbeat_send_polo` 回 Polo；iOS 不回心跳会数秒内断隧道。
+private final class ClassicDirectHeartbeatSession {
+    private let client: OpaquePointer
+    private let condition = NSCondition()
+    private var answered = 0
+    private var ended = false
+    private var stopped = false
+
+    init(client: OpaquePointer) {
+        self.client = client
+        let thread = Thread { [self] in runLoop() }
+        thread.name = "slt.classic.direct.heartbeat"
+        thread.qualityOfService = .userInitiated
+        thread.start()
+    }
+
+    func waitUntilAnswered(timeout: TimeInterval) -> Bool {
+        let deadline = Date(timeIntervalSinceNow: timeout)
+        condition.lock()
+        defer { condition.unlock() }
+        while answered == 0, !ended, !stopped {
+            if !condition.wait(until: deadline) { break }
+        }
+        return answered > 0
+    }
+
+    func stop() {
+        condition.lock()
+        stopped = true
+        condition.broadcast()
+        condition.unlock()
+    }
+
+    private var isStopped: Bool {
+        condition.lock()
+        defer { condition.unlock() }
+        return stopped
+    }
+
+    private func runLoop() {
+        defer {
+            heartbeat_client_free(client)
+            condition.lock()
+            ended = true
+            condition.broadcast()
+            condition.unlock()
+        }
+        var wait: UInt64 = 15
+        while !isStopped {
+            var interval: UInt64 = 0
+            if let marcoErr = heartbeat_get_marco(client, wait, &interval) {
+                let code = marcoErr.pointee.code
+                let msg = marcoErr.pointee.message.map { String(cString: $0) } ?? "unknown"
+                idevice_error_free(marcoErr)
+                if isStopped { return }
+                // code 100：设备休眠（sub 1）或 Marco 迟到（sub 2），按协议继续等待下一次。
+                if code == 100 { continue }
+                DeviceDirectTunnelConfig.shared.log("免回环心跳结束：\(msg)")
+                return
+            }
+            if isStopped { return }
+            if let poloErr = heartbeat_send_polo(client) {
+                let msg = poloErr.pointee.message.map { String(cString: $0) } ?? "unknown"
+                idevice_error_free(poloErr)
+                DeviceDirectTunnelConfig.shared.log("免回环心跳应答失败：\(msg)")
+                return
+            }
+            wait = interval + 5
+            condition.lock()
+            answered += 1
+            condition.broadcast()
+            condition.unlock()
         }
     }
 }
