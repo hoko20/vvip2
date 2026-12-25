@@ -632,13 +632,14 @@ final class DeviceService: ObservableObject {
         directCfg.classicDirectEnabled = bridge != nil
         let preferredRoute = bridge?.route
         directCfg.socketDialer = { port in
-            switch SLDirectLockdownTransport.openAny(port: port, preferred: preferredRoute) {
-            case .success(let ok):
-                return ok.fd
-            case .failure(let error):
-                MinimuxerDirectConfig.shared.log("端口 \(port) 免回环拨号失败：\(error.description)")
-                return nil
+            // 统一经本机 127.0.0.1 回环代理：交给 Rust/tokio/jktcp 的是标准 IPv4 socket，
+            // 而不是 IPv4-mapped + IPV6_BOUND_IF=lo0 的非常规 fd（大块 AFC 上传会 TimedOut）。
+            if let fd = SLDirectLockdownBridge.shared.openProxiedConnection(to: port,
+                                                                           preferred: preferredRoute) {
+                return fd
             }
+            MinimuxerDirectConfig.shared.log("端口 \(port) 免回环代理拨号失败")
+            return nil
         }
 
         if let bridge {

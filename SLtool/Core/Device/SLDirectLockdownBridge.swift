@@ -76,6 +76,129 @@ final class SLDirectLockdownBridge: @unchecked Sendable {
         return self.generation == generation
     }
 
+    /// 为 Classic 免回环直连提供一条标准 `127.0.0.1` IPv4 socket。
+    ///
+    /// 之前把 `AF_INET6` + `::ffff:<en0 IP>` + `IPV6_BOUND_IF=lo0` 的 fd 直接交给
+    /// Rust `idevice_from_fd`，tokio/jktcp 软件 TCP 栈就跑在非常规 IPv4-mapped socket 上：
+    /// 控制帧（lockdownd / 心跳 / CoreDeviceProxy / RSD 握手）都正常，
+    /// 但大块 AFC 上传会在 0 KB 处 `RwAfc: Socket(Kind(TimedOut))`。
+    /// 而远程配对 + 本机回环隧道走的是标准 IPv4 loopback socket，安装一直正常。
+    ///
+    /// 这里在 `127.0.0.1` 开临时端口，由本桥把流量透明转发到免回环上游，
+    /// 返回给 Rust 的是标准 IPv4 loopback client fd（阻塞模式，由 `idevice_from_fd`
+    /// 自行 dup 并设非阻塞）。这样 Rust 侧看到的 socket 形态与远程配对回环一致。
+    func openProxiedConnection(to targetPort: UInt16,
+                               preferred: SLDirectLockdownTransport.Route? = nil) -> Int32? {
+        let listenFD = socket(AF_INET, SOCK_STREAM, 0)
+        guard listenFD >= 0 else {
+            LogStore.shared.warn("免回环代理创建监听 socket 失败 errno=\(errno)")
+            return nil
+        }
+        defer { _ = close(listenFD) }
+        var reuse: Int32 = 1
+        _ = setsockopt(listenFD, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(listenFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = 0
+        let bindRC: Int32 = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                bind(listenFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRC == 0 else {
+            LogStore.shared.warn("免回环代理绑定本机端口失败 errno=\(errno)")
+            return nil
+        }
+        guard listen(listenFD, 1) == 0 else {
+            LogStore.shared.warn("免回环代理监听失败 errno=\(errno)")
+            return nil
+        }
+        var bound = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRC: Int32 = withUnsafeMutablePointer(to: &bound) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                getsockname(listenFD, $0, &boundLen)
+            }
+        }
+        guard nameRC == 0, bound.sin_port != 0 else {
+            LogStore.shared.warn("免回环代理读取监听端口失败 errno=\(errno)")
+            return nil
+        }
+
+        // 标准 IPv4 阻塞 socket 连到临时监听端口，idevice_from_fd 会接管这条 fd。
+        let clientFD = socket(AF_INET, SOCK_STREAM, 0)
+        guard clientFD >= 0 else { return nil }
+        _ = setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var dest = sockaddr_in()
+        dest.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        dest.sin_family = sa_family_t(AF_INET)
+        dest.sin_addr.s_addr = inet_addr("127.0.0.1")
+        dest.sin_port = bound.sin_port
+        let connectRC: Int32 = withUnsafePointer(to: &dest) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(clientFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard connectRC == 0 else {
+            _ = close(clientFD)
+            LogStore.shared.warn("免回环代理本机连接失败 errno=\(errno)")
+            return nil
+        }
+        let acceptedFD = accept(listenFD, nil, nil)
+        guard acceptedFD >= 0 else {
+            _ = close(clientFD)
+            LogStore.shared.warn("免回环代理 accept 失败 errno=\(errno)")
+            return nil
+        }
+        _ = setsockopt(acceptedFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
+        var seen = Set<String>()
+        var details: [String] = []
+        guard case .success(let upstream) = SLDirectLockdownTransport.openAny(
+            port: targetPort,
+            preferred: preferred,
+            attempts: { line in
+                if seen.insert(line).inserted { details.append(line) }
+            }
+        ) else {
+            _ = close(acceptedFD)
+            _ = close(clientFD)
+            LogStore.shared.warn("免回环代理上游连接失败（端口 \(targetPort)）")
+            if !details.isEmpty {
+                LogStore.shared.warn("免回环代理上游路径明细：\(details.joined(separator: "；"))")
+            }
+            return nil
+        }
+
+        SLDirectLockdownTransport.setNonBlocking(acceptedFD)
+        SLDirectLockdownTransport.setNonBlocking(upstream.fd)
+        lock.lock()
+        let gen = generation
+        lock.unlock()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            defer {
+                _ = close(acceptedFD)
+                _ = close(upstream.fd)
+            }
+            guard let self else { return }
+            let startedAt = Date()
+            let stats = self.relay(clientFD: acceptedFD,
+                                   upstreamFD: upstream.fd,
+                                   generation: gen)
+            let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
+            LogStore.shared.info(
+                "免回环代理会话结束：端口 \(targetPort)，上行 \(stats.up) B / 下行 \(stats.down) B，"
+                + "先关闭=\(stats.closer)，耗时 \(elapsed) 秒（\(upstream.route.label)）"
+            )
+        }
+        return clientFD
+    }
+
     private func makeListener() -> (fd: Int32, port: UInt16)? {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else {

@@ -1091,12 +1091,42 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
                 var offset = 0
                 while offset < ipaBytes.count {
                     let n = min(chunkSize, ipaBytes.count - offset)
-                    let writeErr = afc_file_write(fileHandle, baseAddress + offset, n)
-                    if let writeErr = writeErr {
+                    // 单分片超时先回退文件游标重试当前片（最多 2 次），
+                    // 避免 jktcp 偶发重传耗尽就立刻拆整条隧道、从 0 KB 重传整个 IPA。
+                    var failedError: UnsafeMutablePointer<IdeviceFfiError>? = nil
+                    for attempt in 0..<3 {
+                        if let err = afc_file_write(fileHandle, baseAddress + offset, n) {
+                            let msg = self.getErrorMessage(from: err)
+                            var seekOK = false
+                            if attempt < 2
+                                && (msg.localizedCaseInsensitiveContains("TimedOut")
+                                    || msg.localizedCaseInsensitiveContains("RwAfc")) {
+                                // whence = 0 即 SEEK_SET，把写游标拉回本片起点。
+                                var newPos: Int64 = 0
+                                if let seekErr = afc_file_seek(fileHandle, Int64(offset), 0, &newPos) {
+                                    idevice_error_free(seekErr)
+                                } else {
+                                    seekOK = true
+                                }
+                            }
+                            if seekOK {
+                                idevice_error_free(err)
+                                DeviceDirectTunnelConfig.shared.log(
+                                    "AFC 分片重试 \(offset / 1024) KB（第 \(attempt + 1) 次）"
+                                )
+                                continue
+                            }
+                            failedError = err
+                            break
+                        }
+                        failedError = nil
+                        break
+                    }
+                    if let writeErr = failedError {
                         let msg = self.getErrorMessage(from: writeErr)
                         debugLog("[IdeviceGateway] sendIpaAfc() afc_file_write failed at \(offset)/\(ipaBytes.count): \(msg)")
                         defer { idevice_error_free(writeErr) }
-                        throw IdeviceGatewayError(.serviceError, reason: "Failed to write to AFC file at \(offset) KB, error: (\(msg))")
+                        throw IdeviceGatewayError(.serviceError, reason: "Failed to write to AFC file at \(offset / 1024) KB, error: (\(msg))")
                     }
                     offset += n
                     if offset == ipaBytes.count || offset % (8 << 20) == 0 {

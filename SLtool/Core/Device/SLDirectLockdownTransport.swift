@@ -211,8 +211,10 @@ enum SLDirectLockdownTransport {
         guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &soLen) == 0, soError == 0 else {
             return .failure(.failure("\(label): connect SO_ERROR=\(soError)"))
         }
-        // 移交给 idevice FFI 的 fd 必须是阻塞模式：Rust 侧按阻塞 socket 做同步读写，
-        // 非阻塞 fd 会让大块 AFC 写立即 EAGAIN 并拖到 TimedOut。
+        // 恢复阻塞模式，保持 fd 移交前的默认语义。
+        // 注意：Rust `idevice_from_fd` 内部会 `dup(fd)` 后自行 `set_nonblocking(true)`
+        // 再交给 tokio，因此大块 AFC 超时并非由这里是否阻塞决定；
+        // 真正避免非常规 IPv4-mapped/lo0 fd 进入 jktcp 的是 `SLDirectLockdownBridge.openProxiedConnection`。
         _ = fcntl(fd, F_SETFL, flags)
         return .success(())
     }
