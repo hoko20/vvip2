@@ -1085,11 +1085,11 @@ public final class IdeviceGateway: BaseDeviceGateway, DeviceGatewayAPI, @uncheck
                 afc_file_close(fileHandle)
             }
             // Classic 免回环自建 RSD 隧道底层是 jktcp 软件 TCP 栈
-            // （DEFAULT_SEND_WINDOW=1 MiB、MSS=1220、MAX_RETRIES=5、head-only 重传），
-            // 单个 1 MiB AFC 包会拆成 ~860 个在途段，只要丢段就极易重传耗尽报
-            // RwAfc: Socket(Kind(TimedOut))（实测首片仅发出约 349 KB 即中断）。
-            // Classic 通道降到 64 KiB/片（~54 段），远程配对走系统隧道保持 1 MiB 不变。
-            let chunkSize = self.useClassicDirectTunnel ? (64 << 10) : (1 << 20)
+            // （DEFAULT_SEND_WINDOW=1 MiB、MSS=1220、MAX_RETRIES=5、head-only 重传）。
+            // 实测 1 MiB 分片在首片 ~349 KB 即超时；64 KiB 分片可传完 39232/39293 KB
+            // 但在长连接尾声仍重传耗尽。进一步降到 16 KiB/片（~14 段），让每片更快拿到
+            // AFC 状态应答、缩小在途窗口；远程配对走系统隧道保持 1 MiB 不变。
+            let chunkSize = self.useClassicDirectTunnel ? (16 << 10) : (1 << 20)
             if self.useClassicDirectTunnel {
                 DeviceDirectTunnelConfig.shared.log("AFC 文件已打开，开始分片写入 \(ipaBytes.count / 1024) KB（分片 \(chunkSize / 1024) KB）")
             }

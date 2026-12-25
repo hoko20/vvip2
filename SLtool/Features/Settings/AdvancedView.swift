@@ -86,6 +86,7 @@ struct AdvancedView: View {
                     supportLine("配对：iOS 26 导入配对文件；iOS 27 可在设备上自助配对")
                     supportLine("「配对文件」页分别保存本机 / 远程两份，按本页开关自动匹配")
                     supportLine("免回环直连只服务本机 lockdownd（62078），需本机配对；远程配对（RPPairing）请改用本机回环隧道")
+                    supportLine("iOS 26.4+ 大包安装推荐远程配对 + 本机回环隧道；免回环直连上传失败时会自动切换")
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)

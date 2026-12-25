@@ -396,8 +396,31 @@ final class DeviceService: ObservableObject {
                     || text.localizedCaseInsensitiveContains("TimedOut") else { throw error }
             LogStore.shared.warn("IPA 上传中断（\(text)），重建设备通道后重试一次")
             _ = try await reconnectTunnel()
-            try await Minimuxer.shared.core.sendIpaAfc(bundleId: bundleID, ipaBytes: ipaData)
-            LogStore.shared.info("重建通道后 IPA 上传成功")
+            do {
+                try await Minimuxer.shared.core.sendIpaAfc(bundleId: bundleID, ipaBytes: ipaData)
+                LogStore.shared.info("重建通道后 IPA 上传成功")
+            } catch {
+                // Classic 免回环直连的 jktcp 软件 TCP 栈在大包长连接尾声仍可能重传耗尽；
+                // 若已导入远程配对文件，自动改用系统 remotepairingd 回环隧道完成本次安装，
+                // 不改动用户在「连接与高级」里的开关设置。
+                let retryText = error.localizedDescription
+                guard let remote = PairingService.shared.remotePairing,
+                      let baseSettings = lastSettings,
+                      retryText.localizedCaseInsensitiveContains("RwAfc")
+                          || retryText.localizedCaseInsensitiveContains("TimedOut") else { throw error }
+                LogStore.shared.warn("免回环直连大包上传再次中断（\(retryText)），自动改用远程配对 + 本机回环隧道重试（需已连接 LocalDevVPN）")
+                var fallbackSettings = baseSettings
+                fallbackSettings.useDirectLockdown = false
+                fallbackSettings.useLocalVPN = true
+                didStart = false
+                state = .idle
+                udid = nil
+                try? await Minimuxer.shared.core.stop()
+                try? await Minimuxer.shared.emproxy.stop()
+                _ = try await connect(pairing: remote, settings: fallbackSettings)
+                try await Minimuxer.shared.core.sendIpaAfc(bundleId: bundleID, ipaBytes: ipaData)
+                LogStore.shared.info("切换到本机回环隧道后 IPA 上传成功")
+            }
         }
         // 必须等 IPA 完整上传再让出前台。之前用固定 2.5 秒定时挂起：
         // 几十 MB 的包 AFC 上传常常超过 2.5 秒，App 在上传中途被冻住，
