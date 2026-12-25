@@ -255,7 +255,7 @@ struct Settings: Codable {
     /// 生成 com.hoko20.SLtool.<团队ID>（与 SideStore 的 9401 后缀规则一致），
     /// 标识固定、刷新时覆盖安装；也可直接粘贴设备上已装的完整标识原样使用。
     var selfBundleIDTeam: String = ""
-    /// 安装时移除应用扩展（每个扩展会占用一个 App ID）
+    /// 安装时移除应用扩展（扩展与宿主共用 App ID；移除会失去多窗口/小组件等功能）
     var stripExtensions: Bool = true
     /// 快捷指令「续签全部应用」的提前天数：剩余天数 ≤ 该值才续签。
     /// -1 = 不限制（每次执行都续签）。默认 3 天。

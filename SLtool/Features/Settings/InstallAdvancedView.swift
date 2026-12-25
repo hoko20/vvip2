@@ -101,7 +101,7 @@ struct InstallAdvancedView: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("安装时移除应用扩展")
                             .font(.system(size: 14, weight: .semibold))
-                        Text("小组件、分享扩展等每个都要占一个 App ID，免费账号只有 10 个。开启后这些功能会失效，但更省名额")
+                        Text("扩展与宿主共用同一个 App ID，不额外占用名额；开启后小组件、分享扩展、多窗口等功能会失效")
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }

@@ -44,8 +44,8 @@ struct AdvancedView: View {
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(.secondary)
                     supportLine("系统：iOS 26 / 27")
-                    supportLine("网络：Wi-Fi、个人热点")
-                    supportLine("隧道：LocalDevVPN（WireGuard 内核）或 Clash Mi / Clash Meta 的 Loopback，二选一即可")
+                    supportLine("网络：Wi-Fi")
+                    supportLine("隧道：LocalDevVPN（WireGuard 内核）或 Clash Mi / Clash Meta 的 Loopback，选一即可，或选择其它同等能力的App")
                     supportLine("配对：远程配对（RPPairing）；iOS 26 导入配对文件，iOS 27 可在设备上自助配对")
                     supportLine("配对文件只需一份，在「设置 → 配对文件」导入")
                 }

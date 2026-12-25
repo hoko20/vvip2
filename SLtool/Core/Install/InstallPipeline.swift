@@ -855,7 +855,7 @@ final class InstallPipeline: ObservableObject {
         }
     }
 
-    /// 删掉 PlugIns 下的 appex，避免每个扩展都占一个 App ID
+    /// 删掉 PlugIns 下的 appex（扩展本身不额外占 App ID，移除是为了精简包并关闭对应功能）
     @discardableResult
     private static func stripExtensions(at appURL: URL) -> Int {
         let plugins = appURL.appendingPathComponent("PlugIns", isDirectory: true)

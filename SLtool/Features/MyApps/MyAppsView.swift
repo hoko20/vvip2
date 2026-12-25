@@ -121,12 +121,12 @@ struct MyAppsView: View {
                     // 与圆角边框错位、层级也乱，视觉上就是布局不协调。
                     SLImportChoiceDialog(title: "这个 IPA 包含 \(pendingExtensionCount) 个应用扩展",
                                          message: pendingIsSelf
-                                            ? "这是 SLtool 自身安装包。移除扩展会省 \(pendingExtensionCount) 个 App ID 名额，但移除后不能使用「在新窗口打开」多窗口功能；保留则功能完整。免费账号只有 10 个 App ID，每个扩展各占一个。"
-                                            : "免费账号只有 10 个 App ID，每个扩展各占一个。移除后小组件、分享菜单这类功能会失效。",
-                                         primaryTitle: "移除扩展安装（省 \(pendingExtensionCount) 个名额）",
+                                            ? "这是 SLtool 自身安装包。应用扩展与本体共用同一个 App ID，不额外占用名额；移除后不能使用「在新窗口打开」多窗口功能，保留则功能完整。"
+                                            : "应用扩展与宿主共用同一个 App ID，不额外占用名额；移除后小组件、分享菜单这类功能会失效。",
+                                         primaryTitle: "移除扩展安装",
                                          secondaryTitle: pendingIsSelf
-                                            ? "保留扩展（可用多窗口，占更多名额）"
-                                            : "保留扩展（功能完整，占用更多名额）",
+                                            ? "保留扩展（可用多窗口）"
+                                            : "保留扩展（功能完整）",
                                          onPrimary: {
                         if let url = pendingIPA { startInstall(url, strip: true) }
                         showExtensionChoice = false
