@@ -145,7 +145,7 @@ struct SettingsView: View {
             } label: {
                 SLRow(icon: "gearshape.2.fill",
                       title: "连接与高级",
-                      subtitle: "隧道、DDI 镜像与连接诊断")
+                      subtitle: "隧道、配对通道与连接诊断")
             }
         }
     }
@@ -162,6 +162,17 @@ struct SettingsView: View {
                       tint: theme.accent,
                       title: "证书与容器",
                       subtitle: "创建、导出与身份对齐")
+            }
+
+            // 安装相关的高级选项从「连接与高级」拆出，归入安装区域：
+            // DDI 镜像、移除扩展、Bundle ID 规则与自身续签。
+            NavigationLink {
+                InstallAdvancedView()
+            } label: {
+                SLRow(icon: "slider.horizontal.3",
+                      tint: theme.accent,
+                      title: "高级",
+                      subtitle: "DDI 镜像、安装选项、Bundle ID 规则与自身续签")
             }
 
             // 商店安装方式已移到「商店设置」（商店页右上角齿轮），与下载偏好放一起。
