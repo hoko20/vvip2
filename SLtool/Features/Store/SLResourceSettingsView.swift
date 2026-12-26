@@ -331,11 +331,13 @@ private struct SLResourceTabEditView: View {
                             .font(.system(size: 11, design: .monospaced)).lineLimit(2...4)
                     }
                 }
-                Section("字段别名覆盖（可选，逗号分隔，优先于默认）") {
+                Section {
                     field("标题", text: $titlePaths)
                     field("封面", text: $coverPaths)
                     field("浏览", text: $viewsPaths)
                     field("下载", text: $downloadsPaths)
+                } header: {
+                    Text("字段别名覆盖（可选，逗号分隔，优先于默认）")
                 } footer: {
                     Text("支持点分路径，如 data.icon、info.views；留空自动探测。")
                 }
