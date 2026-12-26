@@ -27,7 +27,7 @@ struct StoreSettings: Codable {
     /// 是否仅在 Wi-Fi 下下载 IPA / 运行时
     var wifiOnly = false
 
-    /// 下载完成后自动用当前签名证书安装
+    /// 下载完成后自动按「商店设置 → 安装方式」安装
     var autoInstall = true
 
     /// 是否启用分段并发下载（Range 多连接 + 断点续传）。CDN 不支持 Range 时自动回退单连接。

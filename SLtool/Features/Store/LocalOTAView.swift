@@ -43,6 +43,11 @@ struct LocalOTAView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("HTTPS manifest 网关").font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
                         TextField("https://your.domain/genPlist?url={ipa}", text: $gateway)
+                            .onChange(of: gateway) { _, newValue in
+                                var value = StoreSettingsStore.shared.settings
+                                value.otaManifestGateway = newValue
+                                StoreSettingsStore.shared.settings = value
+                            }
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .keyboardType(.URL)

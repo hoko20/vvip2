@@ -242,7 +242,9 @@ final class StoreAccountStore: ObservableObject {
     func exportBackupData(ids: Set<String>? = nil) throws -> Data {
         let selected: [StoreAccount]
         if let ids {
-            selected = accounts.filter { ids.contains(StoreAccount.normalized($0.id)) }
+            // 账号 ID 在库里按小写归一化比较，调用方可能传原始大小写（如 User@icloud.com）。
+            let normalizedIDs = Set(ids.map(StoreAccount.normalized))
+            selected = accounts.filter { normalizedIDs.contains(StoreAccount.normalized($0.id)) }
         } else {
             selected = accounts
         }

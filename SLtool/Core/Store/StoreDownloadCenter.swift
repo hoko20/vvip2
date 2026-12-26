@@ -166,12 +166,15 @@ final class StoreDownloadCenter: ObservableObject {
             // 再切过来看到的是旧列表，必须手点「刷新」才出现新文件。
             StoreDownloadLibrary.shared.reload()
             if StoreSettingsStore.shared.settings.autoInstall {
+                // 按商店设置里的安装方式分派：正版加密包默认走原生安装，
+                // 不再无条件走重签链路（否则 IPAPreflight 会误报「加密包无法安装」）。
                 Task { @MainActor in
-                    do {
-                        try await AppModel.shared.install(ipa: result.fileURL)
-                    } catch {
-                        AppModel.shared.banner = "下载完成，自动安装失败：\(error.localizedDescription)"
-                    }
+                    await StoreInstallDispatcher.install(
+                        package: result.fileURL,
+                        bundleID: result.bundleID,
+                        name: result.displayName,
+                        model: AppModel.shared
+                    )
                 }
             }
         } catch is CancellationError {

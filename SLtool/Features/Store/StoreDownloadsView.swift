@@ -1,24 +1,34 @@
 import SwiftUI
-import ZIPFoundation
 
 /// 商店下载中心：进行中的任务 + 持久化的已下载 IPA 列表。
 /// 任务记录只在本次使用内保留；IPA 本体从目录读取，重启 App 仍能列出、安装、分享。
 struct StoreDownloadsView: View {
+    /// OTA 备用安装的最小入参，任务记录与已下载文件两处共用。
+    private struct OTAInstallRequest: Identifiable {
+        let id = UUID()
+        let ipaURL: URL
+        let title: String
+        let bundleID: String
+        let version: String
+    }
+
     @EnvironmentObject private var model: AppModel
     @StateObject private var downloads = StoreDownloadCenter.shared
     @StateObject private var library = StoreDownloadLibrary.shared
     @StateObject private var accountStore = StoreAccountStore.shared
     @StateObject private var settingsStore = StoreSettingsStore.shared
+    @StateObject private var installer = SLNativeInstallCoordinator.shared
 
     @State private var renameTarget: StoreDownloadedFile?
     @State private var renameText = ""
     @State private var deleteTarget: StoreDownloadedFile?
     @State private var showClearConfirm = false
     @State private var decryptTarget: StoreDecryptTarget?
-    @State private var otaTarget: StoreDownloadedFile?
+    @State private var otaTarget: OTAInstallRequest?
 
     var body: some View {
         List {
+            installProgressSection
             tasksSection
             filesSection
         }
@@ -73,10 +83,38 @@ struct StoreDownloadsView: View {
         .sheet(item: $decryptTarget) { target in
             StoreDecryptSheet(target: target).environmentObject(model)
         }
-        .sheet(item: $otaTarget) { file in
-            LocalOTAView(ipaURL: file.fileURL, title: file.displayName,
-                         bundleID: file.bundleID, version: file.versionText)
+        .sheet(item: $otaTarget) { target in
+            LocalOTAView(ipaURL: target.ipaURL, title: target.title,
+                         bundleID: target.bundleID, version: target.version)
                 .environmentObject(model)
+        }
+    }
+
+    /// 原生安装进行中的实时进度条，不必切到别的页面猜「装到哪了」。
+    @ViewBuilder
+    private var installProgressSection: some View {
+        if installer.isInstalling {
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "arrow.down.circle.dotted")
+                            .foregroundStyle(SLTheme.accent)
+                        Text(installer.activeName ?? "正在安装")
+                            .font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                        Spacer(minLength: 4)
+                        Text(installer.phaseText)
+                            .font(.system(size: 11)).foregroundStyle(.secondary)
+                    }
+                    ProgressView(value: installer.fraction)
+                        .progressViewStyle(.linear)
+                        .tint(SLTheme.accent)
+                    Text(String(format: "%.0f%%", installer.fraction * 100))
+                        .font(.system(size: 10.5, design: .monospaced)).foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 4)
+            } header: {
+                Text("安装进度")
+            }
         }
     }
 
@@ -134,13 +172,13 @@ struct StoreDownloadsView: View {
                     .font(.system(size: 10.5)).foregroundStyle(.tertiary)
                     .textSelection(.enabled)
                     .lineLimit(2)
+                if installer.isInstalling && installer.activeURL == result.fileURL {
+                    inlineInstallProgress
+                }
                 HStack(spacing: 18) {
                     rowButton("安装") {
-                        Task {
-                            await nativeInstall(fileURL: result.fileURL,
-                                                bundleID: result.bundleID,
-                                                name: result.displayName)
-                        }
+                        Task { await install(result.fileURL, bundleID: result.bundleID,
+                                             name: result.displayName, version: result.version) }
                     }
                     rowButton("分享") { SLSharePresenter.present(SLShareItem([result.fileURL])) }
                     rowButton("移除记录", muted: true) { downloads.remove(id: job.id) }
@@ -214,20 +252,27 @@ struct StoreDownloadsView: View {
                 .font(.system(size: 10)).foregroundStyle(.tertiary)
                 .lineLimit(1)
 
-            // 功能一排图标（商店下载的是未砸壳正版包，固定走原生直装，不提供重签）
+            if installer.isInstalling && installer.activeURL == file.fileURL {
+                inlineInstallProgress
+            }
+
+            // 功能一排图标（安装方式由「商店设置 → 安装方式」决定；未配置网关时隐藏 OTA）
             HStack(spacing: 0) {
                 fileAction(icon: "app.badge.checkmark", label: "安装", tint: SLTheme.accentDeep) {
-                    Task { await nativeInstall(file) }
+                    Task { await install(file.fileURL, bundleID: file.bundleID,
+                                         name: file.displayName, version: file.versionText) }
                 }
+                .disabled(installer.isInstalling)
                 fileAction(icon: "key.fill", label: "解密", tint: SLTheme.accent) {
                     decryptTarget = StoreDecryptTarget(fileURL: file.fileURL,
                                                        displayName: file.displayName,
                                                        isTemporary: false)
                 }
-                // OTA 备用安装：仅在配置了 https manifest 网关时显示，避免放出不可用的假入口。
-                if settingsStore.settings.otaManifestGateway.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("https") {
+                // OTA 备用安装：仅在配置了合法 https manifest 网关时显示，避免放出不可用的假入口。
+                if Self.isOTAReady(settingsStore.settings.otaManifestGateway) {
                     fileAction(icon: "antenna.radiowaves.left.and.right", label: "OTA", tint: SLTheme.accent.opacity(0.72)) {
-                        otaTarget = file
+                        otaTarget = OTAInstallRequest(ipaURL: file.fileURL, title: file.displayName,
+                                                      bundleID: file.bundleID, version: file.versionText)
                     }
                 }
                 fileAction(icon: "square.and.arrow.up", label: "分享", tint: .secondary) {
@@ -288,6 +333,12 @@ struct StoreDownloadsView: View {
 
     // MARK: - 动作
 
+    private static func isOTAReady(_ gateway: String) -> Bool {
+        let text = gateway.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.hasPrefix("https://"), let url = URL(string: text), url.host != nil else { return false }
+        return true
+    }
+
     private func statusIcon(_ status: StoreDownloadCenter.Job.Status) -> String {
         switch status {
         case .running: return "arrow.down.circle"
@@ -322,59 +373,33 @@ struct StoreDownloadsView: View {
         return "\(job.stage) · \(received)\(total)\(speed)"
     }
 
-    /// 原生安装：不走重签，正版 IPA + 购买记录原样交给系统安装器。
-    private func nativeInstall(_ file: StoreDownloadedFile) async {
-        await nativeInstall(fileURL: file.fileURL, bundleID: file.bundleID, name: file.displayName)
-    }
-
-    private func nativeInstall(fileURL: URL, bundleID: String, name: String) async {
-        // 安装前先确认本机回环隧道通，避免走到一半才失败。
-        guard await SLNativeInstaller.probeTunnel() else {
-            model.banner = SLNativeInstaller.tunnelHint
-            return
-        }
-        guard let pairing = model.pairing else {
-            model.banner = "请先导入 RPPairing 远程配对文件"
-            return
-        }
-        guard SLNativeInstaller.isAvailable else {
-            model.banner = "当前构建不含原生安装组件，请在设置里改用重签安装或重新构建"
-            return
-        }
-        guard SLNativeInstaller.isSystemVersionSupported() else {
-            model.banner = "原生安装需要 iOS 17.4 及以上"
-            return
-        }
-        do {
-            let pairingFile = try SLNativeInstaller.preparePairingFile(pairing.content)
-            let resolvedID = bundleID.isEmpty ? (try? readBundleID(from: fileURL)) ?? "" : bundleID
-            model.banner = "\(name) 正在原生安装，请保持 LocalDevVPN 连接…"
-            let outcome = try await SLNativeInstaller.install(package: fileURL,
-                                                              bundleID: resolvedID,
-                                                              pairingFile: pairingFile) { phase in
-                switch phase {
-                case .connecting: break
-                case .uploading(let f): LogStore.shared.info("原生安装上传 \(Int(f * 100))%")
-                case .installing(let f): LogStore.shared.info("原生安装中 \(Int(f * 100))%")
-                }
+    private var inlineInstallProgress: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text("\(installer.phaseText) · \(String(format: "%.0f%%", installer.fraction * 100))")
+                    .font(.system(size: 10.5, weight: .medium)).foregroundStyle(SLTheme.accent)
+                Spacer()
+                Text("请保持 LocalDevVPN 连接")
+                    .font(.system(size: 10)).foregroundStyle(.tertiary)
             }
-            model.banner = outcome.upgraded ? "\(name) 已升级安装" : "\(name) 原生安装完成"
-        } catch {
-            model.banner = "原生安装失败：\(error.localizedDescription)"
+            ProgressView(value: installer.fraction)
+                .progressViewStyle(.linear)
+                .tint(SLTheme.accent)
         }
+        .padding(.vertical, 2)
     }
 
-    /// 从 IPA 的 Info.plist 读 Bundle ID（只在 sidecar 缺失时用）。
-    private func readBundleID(from ipa: URL) throws -> String {
-        guard let archive = Archive(url: ipa, accessMode: .read),
-              let entry = archive.first(where: { $0.path.hasSuffix(".app/Info.plist") }) else {
-            return ""
+    /// 按商店设置里的安装方式分派安装，并把进度显示在下载任务页。
+    private func install(_ fileURL: URL, bundleID: String, name: String, version: String) async {
+        await StoreInstallDispatcher.install(
+            package: fileURL,
+            bundleID: bundleID,
+            name: name,
+            model: model
+        ) {
+            otaTarget = OTAInstallRequest(ipaURL: fileURL, title: name,
+                                          bundleID: bundleID, version: version)
         }
-        var data = Data()
-        _ = try archive.extract(entry) { data.append($0) }
-        guard let plist = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
-              let identifier = plist["CFBundleIdentifier"] as? String else { return "" }
-        return identifier
     }
 
     private func retry(_ job: StoreDownloadCenter.Job) {

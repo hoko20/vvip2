@@ -53,7 +53,7 @@ enum SLNativeInstaller {
         let after: InstalledApp?
     }
 
-    enum Phase: Equatable {
+    enum Phase: Equatable, Sendable {
         case connecting
         case uploading(Double)
         case installing(Double)

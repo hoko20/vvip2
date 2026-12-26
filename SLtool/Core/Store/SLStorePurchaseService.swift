@@ -31,7 +31,10 @@ final class SLStorePurchaseService {
 
     private struct Cache: Codable {
         var savedAt: Date = Date()
+        /// 旧版全局单账号缓存，仅用于兼容解码；新写入一律按 dsid 分账号存 byAccount。
         var apps: [PurchasedApp] = []
+        /// 按下载账号（dsid，缺失时退化为归一化 Apple ID）隔离的已购缓存。
+        var byAccount: [String: [PurchasedApp]] = [:]
     }
 
     // MARK: - 常量
@@ -43,16 +46,27 @@ final class SLStorePurchaseService {
 
     // MARK: - 缓存
 
-    func cachedApps() -> [PurchasedApp] {
-        Store.shared.read(Cache.self, from: Self.cacheName)?.apps ?? []
+    /// 读取指定下载账号的已购缓存。旧版全局缓存不迁移，避免把上一个账号的已购串到新账号。
+    func cachedApps(account: StoreAccount) -> [PurchasedApp] {
+        guard let cache = Store.shared.read(Cache.self, from: Self.cacheName) else { return [] }
+        return cache.byAccount[Self.key(for: account)] ?? []
     }
 
     func clearCache() {
         Store.shared.remove(Self.cacheName)
     }
 
-    private func save(_ apps: [PurchasedApp]) {
-        Store.shared.write(Cache(savedAt: Date(), apps: apps), to: Self.cacheName)
+    private static func key(for account: StoreAccount) -> String {
+        let dsid = account.dsid.trimmingCharacters(in: .whitespacesAndNewlines)
+        return dsid.isEmpty ? StoreAccount.normalized(account.id) : dsid
+    }
+
+    private func save(_ apps: [PurchasedApp], account: StoreAccount) {
+        var cache = Store.shared.read(Cache.self, from: Self.cacheName) ?? Cache()
+        cache.byAccount[Self.key(for: account)] = apps
+        cache.apps = []
+        cache.savedAt = Date()
+        Store.shared.write(cache, to: Self.cacheName)
     }
 
     // MARK: - 对外：同步
@@ -132,12 +146,13 @@ final class SLStorePurchaseService {
         try Task.checkCancellation()
         for list in results { all.append(contentsOf: list) }
 
-        // 4) 与本地缓存合并：本次没返回的已购（尤其已下架）不丢失。
-        let merged = Self.merge(all, cached: cachedApps())
+        // 4) 只与「当前账号」的缓存合并：本次没返回的已购（尤其已下架）不丢失，
+        //    同时避免把上一个下载账号的已购项目混进来。
+        let merged = Self.merge(all, cached: cachedApps(account: active))
         guard !merged.isEmpty else {
             throw SLStoreError.network("没有读取到已购项目。请确认此账号在 App Store 有下载记录，或稍后重试")
         }
-        save(merged)
+        save(merged, account: active)
         return merged
     }
 

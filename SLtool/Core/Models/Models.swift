@@ -169,6 +169,7 @@ enum AnisetteSource: String, Codable, CaseIterable, Identifiable {
 enum StoreInstallMethod: String, Codable, CaseIterable, Identifiable {
     case native
     case resign
+    case ota
 
     var id: String { rawValue }
 
@@ -176,6 +177,7 @@ enum StoreInstallMethod: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .native: return "原生安装"
         case .resign: return "重签安装"
+        case .ota: return "OTA 备用"
         }
     }
 
@@ -183,6 +185,7 @@ enum StoreInstallMethod: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .native: return "正版 IPA 原样交给系统，保留正版 Bundle ID"
         case .resign: return "用当前证书改写签名（会加团队后缀）"
+        case .ota: return "经本机服务 + https manifest 网关走 itms-services，需先配置网关"
         }
     }
 }

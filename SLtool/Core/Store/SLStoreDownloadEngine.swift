@@ -259,13 +259,15 @@ final class SLStoreDownloadEngine {
     typealias ProgressHandler = (SLIPADownloadProgress) -> Void
     typealias StageHandler = (Stage) -> Void
 
-    struct DownloadedIPA: Sendable, Equatable {
+    struct DownloadedIPA: Sendable, Equatable, Identifiable {
         let fileURL: URL
         let appID: String
         let version: String
         let bundleID: String
         let displayName: String
         let size: Int64
+
+        var id: String { fileURL.path }
     }
 
     /// 下载诊断（脱敏）：便于真机定位失败在哪一步。

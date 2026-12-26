@@ -92,8 +92,12 @@ struct StoreHomeView: View {
                 }
             }
             .onAppear {
+                country = settingsStore.settings.country
+                platform = settingsStore.settings.platform
                 consumePendingDownloadsRequest()
             }
+            .onChange(of: settingsStore.settings.country) { _, newValue in country = newValue }
+            .onChange(of: settingsStore.settings.platform) { _, newValue in platform = newValue }
             .onChange(of: model.pendingStoreDownloads) { _, newValue in
                 if newValue { consumePendingDownloadsRequest() }
             }

@@ -1,5 +1,4 @@
 import SwiftUI
-import ZIPFoundation
 import UniformTypeIdentifiers
 
 /// 砸壳解密统一入口：解密产物列表 + 导入 IPA 解密。
@@ -15,6 +14,7 @@ struct SLDecryptView: View {
     @State private var decryptTarget: StoreDecryptTarget?
     @State private var showIPAImporter = false
     @State private var resignTarget: SLDecryptArtifact?
+    @State private var otaArtifact: SLDecryptArtifact?
 
     var body: some View {
         List {
@@ -55,6 +55,12 @@ struct SLDecryptView: View {
         .onReceive(NotificationCenter.default.publisher(for: .slCacheDidClean)) { _ in reload() }
         .sheet(item: $decryptTarget) { target in
             StoreDecryptSheet(target: target).environmentObject(model)
+        }
+        .sheet(item: $otaArtifact) { artifact in
+            LocalOTAView(ipaURL: SLDecryptIndex.outputURL(for: artifact),
+                         title: artifact.appName.isEmpty ? artifact.outputName : artifact.appName,
+                         bundleID: artifact.bundleID, version: artifact.version)
+                .environmentObject(model)
         }
         .fileImporter(isPresented: $showIPAImporter,
                       allowedContentTypes: ipaContentTypes,
@@ -230,12 +236,19 @@ struct SLDecryptView: View {
 
     // MARK: - 安装
 
-    /// 「安装」按钮按设置里的安装方式分派：原生直装 / 重签侧载。
+    /// 「安装」按钮按设置里的安装方式分派：原生直装 / 重签侧载 / OTA 备用。
     private func install(_ artifact: SLDecryptArtifact) async {
         let url = SLDecryptIndex.outputURL(for: artifact)
         switch model.settings.storeInstallMethod {
-        case .native:
-            await nativeInstall(url)
+        case .native, .ota:
+            await StoreInstallDispatcher.install(
+                package: url,
+                bundleID: artifact.bundleID,
+                name: artifact.appName.isEmpty ? artifact.outputName : artifact.appName,
+                model: model
+            ) {
+                otaArtifact = artifact
+            }
         case .resign:
             resignTarget = artifact
         }
@@ -248,44 +261,5 @@ struct SLDecryptView: View {
         } catch {
             model.banner = "重签安装失败：\(error.localizedDescription)"
         }
-    }
-
-    private func nativeInstall(_ url: URL) async {
-        // 解密产物是原开发者签名，走原生安装（正版直装通道）
-        guard await SLNativeInstaller.probeTunnel() else {
-            model.banner = SLNativeInstaller.tunnelHint
-            return
-        }
-        guard let pairing = model.pairing else {
-            model.banner = "请先导入 RPPairing 远程配对文件"
-            return
-        }
-        guard SLNativeInstaller.isAvailable else {
-            model.banner = "当前构建不含原生安装组件，请重新构建"
-            return
-        }
-        guard SLNativeInstaller.isSystemVersionSupported() else {
-            model.banner = "原生安装需要 iOS 17.4 及以上"
-            return
-        }
-        do {
-            let pairingFile = try SLNativeInstaller.preparePairingFile(pairing.content)
-            let outcome = try await SLNativeInstaller.install(package: url,
-                                                              bundleID: readBundleID(from: url),
-                                                              pairingFile: pairingFile) { _ in }
-            model.banner = outcome.upgraded ? "已升级安装" : "原生安装完成"
-        } catch {
-            model.banner = "原生安装失败：\(error.localizedDescription)"
-        }
-    }
-
-    private func readBundleID(from ipa: URL) -> String {
-        guard let archive = Archive(url: ipa, accessMode: .read),
-              let entry = archive.first(where: { $0.path.hasSuffix(".app/Info.plist") }) else { return "" }
-        var data = Data()
-        _ = try? archive.extract(entry) { data.append($0) }
-        guard let plist = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
-              let identifier = plist["CFBundleIdentifier"] as? String else { return "" }
-        return identifier
     }
 }

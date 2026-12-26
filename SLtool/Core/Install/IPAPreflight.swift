@@ -157,10 +157,9 @@ enum IPAPreflight {
             let displayName = (plist["CFBundleDisplayName"] as? String)
                 ?? (plist["CFBundleName"] as? String) ?? executable
             throw SLToolError.message("""
-            \(displayName) 是加密包（FairPlay / DRM），无法直接安装。
+            \(displayName) 是带 FairPlay 加密的 App Store 原包，不能重签或放进容器运行。
 
-            请先用「解密」功能对这台设备上已下载的应用砸壳，再导入解密后的 IPA；
-            或改用已解密的安装包。加密包即使解压成功也无法运行。
+            请改用「原生安装」直接安装原包；若要重签或容器运行，先「砸壳解密」再导入解密后的 IPA。
             """)
         }
 

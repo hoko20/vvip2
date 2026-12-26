@@ -16,6 +16,7 @@ struct StoreAppDetailView: View {
     @State private var loadingVersions = false
     @State private var versionError: String?
     @State private var image: UIImage?
+    @State private var otaTarget: SLStoreDownloadEngine.DownloadedIPA?
 
     private var currentJob: StoreDownloadCenter.Job? { downloads.latestJob(appID: app.id) }
     private var isBusy: Bool { downloads.isActive(appID: app.id) }
@@ -46,6 +47,11 @@ struct StoreAppDetailView: View {
                 image = await SLStoreIconCache.load(appID: app.id, from: url)
             }
             await loadVersions()
+        }
+        .sheet(item: $otaTarget) { item in
+            LocalOTAView(ipaURL: item.fileURL, title: item.displayName,
+                         bundleID: item.bundleID, version: item.version)
+                .environmentObject(model)
         }
     }
 
@@ -158,7 +164,7 @@ struct StoreAppDetailView: View {
                             Button {
                                 Task { await installDownloaded(result) }
                             } label: {
-                                Label("用签名账号安装", systemImage: "square.and.arrow.down.on.square")
+                                Label("安装 IPA", systemImage: "square.and.arrow.down.on.square")
                                     .font(.system(size: 12, weight: .medium))
                             }
                             .buttonStyle(.borderedProminent).controlSize(.small).tint(SLTheme.accent)
@@ -411,10 +417,13 @@ struct StoreAppDetailView: View {
     }
 
     private func installDownloaded(_ result: SLStoreDownloadEngine.DownloadedIPA) async {
-        do {
-            try await model.install(ipa: result.fileURL)
-        } catch {
-            model.banner = "安装失败：\(error.localizedDescription)"
+        await StoreInstallDispatcher.install(
+            package: result.fileURL,
+            bundleID: result.bundleID,
+            name: result.displayName,
+            model: model
+        ) {
+            otaTarget = result
         }
     }
 

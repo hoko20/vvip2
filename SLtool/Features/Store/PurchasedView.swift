@@ -45,7 +45,7 @@ struct PurchasedView: View {
                             .buttonStyle(.plain).tint(SLTheme.accent)
                         }
                     } footer: {
-                        Text("列出这个下载账号购买过的 App，包括已下架但仍可下载的。同步结果仅存在本机。")
+                        Text("当前下载账号：\(accountStore.active?.displayName ?? "未登录")。只列出这个账号购买过的 App（含已下架），同步结果按账号隔离存在本机。")
                             .font(.system(size: 11))
                     }
 
@@ -100,12 +100,16 @@ struct PurchasedView: View {
         .sheet(isPresented: $showLogin) {
             StoreSignInView().environmentObject(model)
         }
-        .task {
-            items = SLStorePurchaseService.shared.cachedApps()
-            if accountStore.isSignedIn, items.isEmpty { await load(force: true) }
-        }
-        .onChange(of: accountStore.isSignedIn) { _, signedIn in
-            if signedIn, items.isEmpty { Task { await load(force: true) } }
+        // 切换下载账号后立即换成本账号的缓存；不再把上一个账号的已购留在列表里。
+        .task(id: accountStore.activeID) {
+            searchText = ""
+            message = nil
+            if let account = accountStore.active {
+                items = SLStorePurchaseService.shared.cachedApps(account: account)
+                if items.isEmpty { await load(force: true) }
+            } else {
+                items = []
+            }
         }
     }
 
@@ -148,17 +152,22 @@ struct PurchasedView: View {
             message = "请先登录下载账号"
             return
         }
+        let targetID = account.id
         loading = true
         message = nil
         defer { loading = false }
         do {
             let result = try await SLStorePurchaseService.shared.sync(account: account)
+            // 同步期间用户可能切了账号，旧结果不能覆盖当前账号列表。
+            guard accountStore.active?.id == targetID else { return }
             items = result
             model.banner = "已同步 \(result.count) 个已购项目"
         } catch is CancellationError {
+            guard accountStore.active?.id == targetID else { return }
             message = "同步已取消"
         } catch {
-            let cached = SLStorePurchaseService.shared.cachedApps()
+            guard accountStore.active?.id == targetID else { return }
+            let cached = SLStorePurchaseService.shared.cachedApps(account: account)
             if cached.isEmpty {
                 message = error.localizedDescription
             } else {
