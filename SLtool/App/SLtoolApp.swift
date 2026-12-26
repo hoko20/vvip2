@@ -27,6 +27,11 @@ struct SLtoolApp: App {
     @StateObject private var theme = AppTheme.shared
     @UIApplicationDelegateAdaptor(SLAppDelegate.self) private var appDelegate
 
+    init() {
+        // 一次性把旧「追剧 APP」接口设置迁到通用 APP 资源配置
+        SLResourceStore.shared.migrateIfNeeded(from: StoreSettingsStore.shared.settings)
+    }
+
     var body: some Scene {
         WindowGroup {
             RootView()

@@ -1,19 +1,24 @@
 import SwiftUI
 
-/// 追剧 APP 详情页：大封面 + 版本/链接清单（可打开或复制）+ 内容说明 + 图片/文件。
-struct SLDramaDetailView: View {
+/// APP 资源详情页：大封面 + 链接清单（可打开或复制）+ 说明 + 图片/文件。
+/// 详情模板留空或请求失败时降级为列表项信息，不整页报错。
+struct SLResourceDetailView: View {
     @EnvironmentObject private var theme: AppTheme
-    @StateObject private var settingsStore = StoreSettingsStore.shared
+    @ObservedObject private var resources = SLResourceStore.shared
 
-    let item: SLDramaItem
+    let item: SLResourceItem
 
-    @State private var detail: SLDramaDetail?
+    @State private var detail: SLResourceDetail?
     @State private var cover: UIImage?
     @State private var loading = true
     @State private var errorMessage: String?
     @State private var toast: String?
 
-    private var settings: StoreSettings { settingsStore.settings }
+    private var config: SLResourceConfig { resources.config }
+    private var currentTab: SLResourceTab? {
+        config.tabs.first { $0.id == config.selectedTabID }
+    }
+    private var coverKey: String { "\(item.sourceKey)|\(item.id)" }
 
     var body: some View {
         ScrollView {
@@ -28,16 +33,17 @@ struct SLDramaDetailView: View {
                 } else if let errorMessage {
                     SLCard(padding: 14) {
                         VStack(alignment: .leading, spacing: 8) {
-                            Label("加载失败", systemImage: "exclamationmark.triangle")
+                            Label("详情加载失败", systemImage: "exclamationmark.triangle")
                                 .font(.system(size: 13, weight: .semibold)).foregroundStyle(SLTheme.danger)
                             Text(errorMessage).font(.system(size: 11)).foregroundStyle(.secondary)
                             Button("重试") { Task { await load() } }
                                 .font(.system(size: 12, weight: .medium)).foregroundStyle(theme.accent)
                         }
                     }
-                } else if let detail {
+                }
+                if let detail {
                     statsCard(detail)
-                    if !detail.versions.isEmpty { versionsSection(detail) }
+                    if !detail.links.isEmpty { linksSection(detail) }
                     if !detail.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         contentCard(detail.content)
                     }
@@ -47,17 +53,17 @@ struct SLDramaDetailView: View {
             }
             .padding(16)
         }
-        .background(SLTheme.background)
+        .slPageBackground()
         .navigationTitle("详情")
         .navigationBarTitleDisplayMode(.inline)
-        .task { await load() }
+        .task(id: item.id) { await load() }
         .overlay(alignment: .top) {
             if let toast {
                 SLToast(text: toast)
                     .padding(.horizontal, 16).padding(.top, 8)
                     .transition(.move(edge: .top).combined(with: .opacity))
                     .task {
-                        try? await Task.sleep(nanoseconds: 1_600_000_000)
+                        guard (try? await Task.sleep(nanoseconds: 1_600_000_000)) != nil else { return }
                         withAnimation { self.toast = nil }
                     }
             }
@@ -70,14 +76,14 @@ struct SLDramaDetailView: View {
     private var hero: some View {
         VStack(alignment: .leading, spacing: 10) {
             ZStack(alignment: .bottomLeading) {
-                if let image = cover ?? SLDramaCoverCache.cached(id: item.id) {
+                if let image = cover ?? SLResourceCoverCache.cached(key: coverKey) {
                     Image(uiImage: image).resizable().scaledToFill()
                 } else {
                     Rectangle().fill(theme.accentSoft)
-                        .overlay(Image(systemName: "film").font(.system(size: 44)).foregroundStyle(theme.accent.opacity(0.5)))
+                        .overlay(Image(systemName: "apps.iphone").font(.system(size: 44)).foregroundStyle(theme.accent.opacity(0.5)))
                 }
-                if !item.notice.isEmpty {
-                    Text(item.notice)
+                if config.cardFields.showNotice && !item.subtitle.isEmpty {
+                    Text(item.subtitle)
                         .font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
                         .padding(.horizontal, 9).padding(.vertical, 4)
                         .background(Color.black.opacity(0.55), in: Capsule())
@@ -91,24 +97,24 @@ struct SLDramaDetailView: View {
                 Text(item.title.isEmpty ? "未命名" : item.title)
                     .font(.system(size: 20, weight: .bold))
                     .foregroundStyle(Color.primary)
-                if !item.mark.isEmpty {
+                if config.cardFields.showMark && !item.mark.isEmpty {
                     SLBadge(text: item.mark, color: theme.accent)
                 }
             }
-            if !item.updateTimeText.isEmpty {
-                Text("更新于 \(item.updateTimeText)")
+            if !item.updatedAt.isEmpty {
+                Text("更新于 \(item.updatedAt)")
                     .font(.system(size: 11)).foregroundStyle(.tertiary)
             }
         }
     }
 
-    private func statsCard(_ d: SLDramaDetail) -> some View {
+    private func statsCard(_ d: SLResourceDetail) -> some View {
         HStack(spacing: 0) {
             stat(value: "\(d.views)", label: "浏览", icon: "eye")
             Divider().frame(height: 30)
             stat(value: "\(d.downloads)", label: "下载", icon: "arrow.down.to.line")
             Divider().frame(height: 30)
-            stat(value: "\(d.versions.count)", label: "版本", icon: "square.stack")
+            stat(value: "\(d.links.count)", label: "链接", icon: "square.stack")
         }
         .padding(.vertical, 12)
         .background(SLTheme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
@@ -123,32 +129,32 @@ struct SLDramaDetailView: View {
         .frame(maxWidth: .infinity)
     }
 
-    // MARK: - 版本与链接
+    // MARK: - 链接
 
-    private func versionsSection(_ d: SLDramaDetail) -> some View {
+    private func linksSection(_ d: SLResourceDetail) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             SLSectionTitle(text: "版本与链接")
-            ForEach(d.versions) { v in
-                versionRow(v)
+            ForEach(d.links) { link in
+                linkRow(link)
             }
         }
     }
 
-    private func versionRow(_ v: SLDramaVersion) -> some View {
-        let linkURL = Self.openableURL(v.value)
+    private func linkRow(_ link: SLResourceLink) -> some View {
+        let linkURL = Self.openableURL(link.value)
         return SLCard(padding: 13) {
             VStack(alignment: .leading, spacing: 8) {
-                Text(v.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "链接" : v.key)
+                Text(link.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "链接" : link.key)
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(Color.primary)
-                Text(v.value.trimmingCharacters(in: .whitespacesAndNewlines))
+                Text(link.value.trimmingCharacters(in: .whitespacesAndNewlines))
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
 
                 HStack(spacing: 10) {
                     Button {
-                        UIPasteboard.general.string = v.value.trimmingCharacters(in: .whitespacesAndNewlines)
+                        UIPasteboard.general.string = link.value.trimmingCharacters(in: .whitespacesAndNewlines)
                         showToast("已复制")
                     } label: {
                         Label("复制", systemImage: "doc.on.doc")
@@ -174,8 +180,7 @@ struct SLDramaDetailView: View {
         }
     }
 
-    /// 接口里的 value 可能是「apps.apple.com/...」「pan.quark.cn/...」这类无协议域名，
-    /// 也可能是纯文字说明。只有看起来像域名/网址时才给「打开链接」按钮。
+    /// 接口里的 value 可能是无协议域名或纯文字说明，只在看起来像网址时才给「打开链接」。
     private static func openableURL(_ raw: String) -> URL? {
         let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !text.contains(" "), text.contains(".") else { return nil }
@@ -199,13 +204,13 @@ struct SLDramaDetailView: View {
         }
     }
 
-    private func imagesSection(_ d: SLDramaDetail) -> some View {
+    private func imagesSection(_ d: SLResourceDetail) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             SLSectionTitle(text: "截图")
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
                     ForEach(d.images, id: \.self) { path in
-                        if let url = settings.dramaCoverURL(path) {
+                        if let url = SLResourceService.mediaURL(path, config: config, tab: currentTab) {
                             AsyncImage(url: url) { phase in
                                 if case .success(let img) = phase {
                                     img.resizable().scaledToFill()
@@ -223,7 +228,7 @@ struct SLDramaDetailView: View {
         }
     }
 
-    private func filesSection(_ d: SLDramaDetail) -> some View {
+    private func filesSection(_ d: SLResourceDetail) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             SLSectionTitle(text: "文件")
             ForEach(d.files, id: \.self) { path in
@@ -233,7 +238,7 @@ struct SLDramaDetailView: View {
                         Text(path).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
                         Spacer()
                         Button {
-                            UIPasteboard.general.string = settings.dramaCoverURL(path)?.absoluteString ?? path
+                            UIPasteboard.general.string = SLResourceService.mediaURL(path, config: config, tab: currentTab)?.absoluteString ?? path
                             showToast("已复制地址")
                         } label: {
                             Image(systemName: "doc.on.doc").foregroundStyle(theme.accent)
@@ -252,12 +257,20 @@ struct SLDramaDetailView: View {
         errorMessage = nil
         defer { loading = false }
         do {
-            detail = try await SLDramaService.shared.loadDetail(id: item.id, settings: settings)
-            if let url = settings.dramaCoverURL(detail?.cover ?? item.cover) {
-                cover = await SLDramaCoverCache.load(id: item.id, from: url)
+            let loaded = try await SLResourceService.shared.loadDetail(item: item, config: config, tab: currentTab)
+            detail = loaded
+            if let url = SLResourceService.mediaURL(loaded.cover, config: config, tab: currentTab) {
+                cover = await SLResourceCoverCache.load(key: coverKey, from: url)
             }
         } catch {
+            // 详情失败时仍显示列表已有的标题/封面/统计，不整页空白
+            detail = SLResourceParser.mapDetail([:], fallback: item,
+                                                aliases: SLResourceParser.mergedAliases(
+                                                    SLResourceService.resolve(config: config, tab: currentTab).fieldMap))
             errorMessage = error.localizedDescription
+            if cover == nil, let url = SLResourceService.mediaURL(item.cover, config: config, tab: currentTab) {
+                cover = await SLResourceCoverCache.load(key: coverKey, from: url)
+            }
         }
     }
 

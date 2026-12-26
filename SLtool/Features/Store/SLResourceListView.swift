@@ -1,85 +1,103 @@
 import SwiftUI
 
-/// 追剧 APP 资源站列表页。
-/// - 搜索走导航栏 .searchable（iOS 26 规范），刷新 + 设置放右上角 toolbar。
-/// - 所有接口地址来自 StoreSettings（可在设置页自定义）。
-/// - 加载用「代次计数」：刷新永远有效，过期请求结果不会覆盖新结果。
-struct SLDramaListView: View {
+/// APP 资源列表页。
+/// - 顶部分类 Tab 可自定义添加/显隐/排序，每个 Tab 可绑定独立接口。
+/// - 搜索走导航栏 .searchable，刷新 + 设置放右上角 toolbar。
+/// - 加载用「代次计数」+ .task(id:)，切 Tab 或刷新时旧结果不会覆盖新结果。
+struct SLResourceListView: View {
     @EnvironmentObject private var theme: AppTheme
-    // 单例不能用 @StateObject 持有（语义错误），应为 @ObservedObject 才能收到设置页改动。
-    @ObservedObject private var settingsStore = StoreSettingsStore.shared
+    @ObservedObject private var resources = SLResourceStore.shared
 
-    @State private var items: [SLDramaItem] = []
-    @State private var coverImages: [Int: UIImage] = [:]
+    @State private var items: [SLResourceItem] = []
+    @State private var coverImages: [String: UIImage] = [:]
     @State private var page = 1
     @State private var lastPage = 1
+    @State private var hasMore = false
     @State private var loading = false
     @State private var loadingMore = false
     @State private var errorMessage: String?
     @State private var searchText = ""
-    /// 每次刷新自增；请求回来时代次不符即丢弃，避免旧结果盖掉新结果。
     @State private var loadGeneration = 0
 
-    private var settings: StoreSettings { settingsStore.settings }
+    private var config: SLResourceConfig { resources.config }
+    private var currentTab: SLResourceTab? {
+        config.tabs.first { $0.id == config.selectedTabID }
+    }
+    private var visibleTabs: [SLResourceTab] { config.tabs.filter(\.enabled) }
 
-    /// 封面优先取内存缓存：从详情页返回或视图重建导致 `coverImages` 重置时，
-    /// 已加载过的封面能立刻显示，不再先闪占位图、等异步任务回填。
-    private func cover(for item: SLDramaItem) -> UIImage? {
-        coverImages[item.id] ?? SLDramaCoverCache.cached(id: item.id)
+    private func coverKey(_ item: SLResourceItem) -> String {
+        "\(currentTab?.id ?? "default")|\(item.id)"
     }
 
-    private var filtered: [SLDramaItem] {
+    private func cover(for item: SLResourceItem) -> UIImage? {
+        let key = coverKey(item)
+        return coverImages[key] ?? SLResourceCoverCache.cached(key: key)
+    }
+
+    private var filtered: [SLResourceItem] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return items }
         return items.filter {
-            $0.title.localizedCaseInsensitiveContains(q) || $0.mark.localizedCaseInsensitiveContains(q)
+            $0.title.localizedCaseInsensitiveContains(q)
+                || $0.mark.localizedCaseInsensitiveContains(q)
+                || $0.subtitle.localizedCaseInsensitiveContains(q)
         }
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
-                if let errorMessage {
-                    errorCard(errorMessage)
-                }
-
-                if loading && items.isEmpty {
-                    HStack(spacing: 8) {
-                        ProgressView()
-                        Text("加载中…").font(.system(size: 12)).foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity).padding(.vertical, 56)
-                } else if filtered.isEmpty && !searchText.isEmpty {
-                    VStack(spacing: 8) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 28, weight: .light))
-                            .foregroundStyle(.tertiary)
-                        Text("没有匹配的结果").font(.system(size: 13)).foregroundStyle(.secondary)
-                        Text("试试其它关键词").font(.system(size: 11)).foregroundStyle(.tertiary)
-                    }
-                    .frame(maxWidth: .infinity).padding(.vertical, 56)
-                } else {
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 14),
-                                        GridItem(.flexible(), spacing: 14)], spacing: 14) {
-                        ForEach(filtered) { item in
-                            NavigationLink { SLDramaDetailView(item: item) } label: {
-                                dramaCard(item)
-                            }
-                            .buttonStyle(.plain)
-                            .task { await loadMoreIfNeeded(current: item) }
-                        }
-                    }
-
-                    loadMoreFooter
-                }
+        VStack(spacing: 0) {
+            if config.showTabs && visibleTabs.count > 1 {
+                tabBar
             }
-            .padding(16)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    if let errorMessage {
+                        errorCard(errorMessage)
+                    }
+
+                    if loading && items.isEmpty {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("加载中…").font(.system(size: 12)).foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity).padding(.vertical, 56)
+                    } else if filtered.isEmpty && !searchText.isEmpty {
+                        VStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 28, weight: .light))
+                                .foregroundStyle(.tertiary)
+                            Text("没有匹配的结果").font(.system(size: 13)).foregroundStyle(.secondary)
+                            Text("试试其它关键词").font(.system(size: 11)).foregroundStyle(.tertiary)
+                        }
+                        .frame(maxWidth: .infinity).padding(.vertical, 56)
+                    } else if filtered.isEmpty && !loading {
+                        VStack(spacing: 8) {
+                            Image(systemName: "tray")
+                                .font(.system(size: 28, weight: .light))
+                                .foregroundStyle(.tertiary)
+                            Text("暂无内容").font(.system(size: 13)).foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity).padding(.vertical, 56)
+                    } else {
+                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 14),
+                                            GridItem(.flexible(), spacing: 14)], spacing: 14) {
+                            ForEach(filtered) { item in
+                                NavigationLink { SLResourceDetailView(item: item) } label: {
+                                    resourceCard(item)
+                                }
+                                .buttonStyle(.plain)
+                                .task { await loadMoreIfNeeded(current: item) }
+                            }
+                        }
+                        loadMoreFooter
+                    }
+                }
+                .padding(16)
+            }
         }
-        // 用全局主题背景（纯色底色或用户自定义图片背景），与全 App 保持一致。
         .slPageBackground()
-        .navigationTitle("追剧 APP")
+        .navigationTitle("APP资源")
         .navigationBarTitleDisplayMode(.inline)
-        // 搜索放到导航栏，点击右上角放大镜展开，符合 iOS 26 规范。
         .searchable(text: $searchText, prompt: "搜索标题 / 标记")
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -87,14 +105,51 @@ struct SLDramaListView: View {
                     Image(systemName: "arrow.clockwise")
                 }
                 .accessibilityLabel("刷新列表")
-                NavigationLink { SLDramaSettingsView() } label: {
+                NavigationLink { SLResourceSettingsView() } label: {
                     Image(systemName: "gearshape")
                 }
-                .accessibilityLabel("追剧接口设置")
+                .accessibilityLabel("资源设置")
             }
         }
-        .task { await load(reset: true) }
+        // 切 Tab 或编辑当前 Tab 接口都只触发一次加载，旧任务自动取消
+        .task(id: currentTab) { await load(reset: true) }
         .refreshable { await load(reset: true) }
+    }
+
+    // MARK: - 分类 Tab
+
+    private var tabBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(visibleTabs) { tab in
+                    let selected = tab.id == config.selectedTabID
+                    Button { selectTab(tab) } label: {
+                        Text(tab.title.isEmpty ? "未命名" : tab.title)
+                            .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                            .foregroundStyle(selected ? Color.white : Color.primary)
+                            .padding(.horizontal, 14).padding(.vertical, 8)
+                            .background(selected ? theme.accent : SLTheme.card, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+        }
+        .background(SLTheme.background)
+    }
+
+    private func selectTab(_ tab: SLResourceTab) {
+        guard tab.id != config.selectedTabID else { return }
+        resources.select(tab: tab)
+        loadGeneration += 1
+        items = []
+        coverImages = [:]
+        page = 1
+        lastPage = 1
+        hasMore = false
+        errorMessage = nil
+        // .task(id: currentTab) 会唯一触发新 Tab 的加载，避免重复请求
     }
 
     // MARK: - 底部加载状态
@@ -107,7 +162,7 @@ struct SLDramaListView: View {
                 Text("加载更多…").font(.system(size: 12)).foregroundStyle(.secondary)
             }
             .frame(maxWidth: .infinity).padding(.vertical, 12)
-        } else if page < lastPage {
+        } else if hasMore {
             Button { Task { await load(reset: false) } } label: {
                 Text("加载更多")
                     .font(.system(size: 13, weight: .medium))
@@ -142,10 +197,10 @@ struct SLDramaListView: View {
         }
     }
 
-    // MARK: - 卡片（iOS 26 风格：大圆角 / 柔和阴影 / 封面角标 / 清晰信息层级）
+    // MARK: - 卡片
 
     @ViewBuilder
-    private func dramaCard(_ item: SLDramaItem) -> some View {
+    private func resourceCard(_ item: SLResourceItem) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             ZStack(alignment: .topLeading) {
                 if let image = cover(for: item) {
@@ -158,18 +213,17 @@ struct SLDramaListView: View {
                         startPoint: .topLeading, endPoint: .bottomTrailing
                     )
                     .overlay {
-                        Image(systemName: "film.stack")
+                        Image(systemName: "apps.iphone")
                             .font(.system(size: 28, weight: .light))
                             .foregroundStyle(theme.accent.opacity(0.55))
                     }
                 }
 
-                // 顶部暗角渐变，保证角标在任意封面上都清晰。
                 LinearGradient(colors: [.black.opacity(0.40), .clear],
                                startPoint: .top, endPoint: .bottom)
 
-                if !item.notice.isEmpty {
-                    Text(item.notice)
+                if config.cardFields.showNotice && !item.subtitle.isEmpty {
+                    Text(item.subtitle)
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.white)
                         .lineLimit(1)
@@ -179,7 +233,6 @@ struct SLDramaListView: View {
                 }
             }
             .frame(height: 118)
-            // 封面顶部两角跟随卡片 18 连续圆角，与整体协调；底部留直角衔接文字区。
             .clipShape(UnevenRoundedRectangle(topLeadingRadius: 18,
                                               topTrailingRadius: 18,
                                               style: .continuous))
@@ -192,11 +245,15 @@ struct SLDramaListView: View {
                     .frame(maxWidth: .infinity, minHeight: 36, alignment: .topLeading)
 
                 HStack(spacing: 10) {
-                    statChip(systemImage: "eye", value: item.views)
-                    statChip(systemImage: "arrow.down.to.line", value: item.downloads)
+                    if config.cardFields.showViews {
+                        statChip(systemImage: "eye", value: item.views)
+                    }
+                    if config.cardFields.showDownloads {
+                        statChip(systemImage: "arrow.down.to.line", value: item.downloads)
+                    }
                     Spacer(minLength: 0)
-                    if !item.updateTimeText.isEmpty {
-                        Text(item.updateTimeText)
+                    if config.cardFields.showTime && !item.updatedAt.isEmpty {
+                        Text(item.updatedAt)
                             .font(.system(size: 9.5))
                             .foregroundStyle(.tertiary)
                             .lineLimit(1)
@@ -214,10 +271,11 @@ struct SLDramaListView: View {
         .shadow(color: theme.isDark ? Color.black.opacity(0.28) : Color.black.opacity(0.06),
                 radius: 8, x: 0, y: 4)
         .task {
-            guard cover(for: item) == nil,
-                  let url = settings.dramaCoverURL(item.cover) else { return }
-            let img = await SLDramaCoverCache.load(id: item.id, from: url)
-            if let img { coverImages[item.id] = img }
+            let key = coverKey(item)
+            guard coverImages[key] == nil, SLResourceCoverCache.cached(key: key) == nil,
+                  let url = SLResourceService.mediaURL(item.cover, config: config, tab: currentTab) else { return }
+            let img = await SLResourceCoverCache.load(key: key, from: url)
+            if let img { coverImages[key] = img }
         }
     }
 
@@ -232,8 +290,6 @@ struct SLDramaListView: View {
 
     // MARK: - 加载
 
-    /// reset=true 刷新（第 1 页，强制重来，不受 loading/loadingMore 限制）；
-    /// reset=false 加载下一页。用 loadGeneration 保证只有最新一次请求能写入 items。
     private func load(reset: Bool) async {
         let gen: Int
         if reset {
@@ -242,13 +298,11 @@ struct SLDramaListView: View {
             loading = true
             errorMessage = nil
         } else {
-            // 刷新进行中不允许加载更多：否则会用旧 page 取数并把结果追加到刚刷新的新列表。
-            guard !loading, !loadingMore, page < lastPage else { return }
+            guard !loading, !loadingMore, hasMore else { return }
             gen = loadGeneration
             loadingMore = true
         }
         defer {
-            // 只清自己这一代的状态，避免旧请求完成时使用新请求的 loading 标志。
             if gen == loadGeneration {
                 loading = false
                 loadingMore = false
@@ -257,29 +311,28 @@ struct SLDramaListView: View {
 
         let target = reset ? 1 : page + 1
         do {
-            let result = try await SLDramaService.shared.loadList(page: target, settings: settings)
+            let result = try await SLResourceService.shared.loadList(page: target,
+                                                                     config: config, tab: currentTab)
             guard gen == loadGeneration else { return }
             if reset {
                 items = result.items
-                // 只清掉不再出现在新列表里的封面；保留仍在列表中的图，
-                // 避免从详情页返回触发刷新时所有封面一起闪成占位图。
-                let validIDs = Set(result.items.map(\.id))
-                coverImages = coverImages.filter { validIDs.contains($0.key) }
+                let validKeys = Set(result.items.map(coverKey))
+                coverImages = coverImages.filter { validKeys.contains($0.key) }
             } else {
                 var seen = Set(items.map(\.id))
                 items += result.items.filter { seen.insert($0.id).inserted }
             }
             lastPage = result.lastPage
             page = result.currentPage
+            hasMore = result.hasMore
         } catch {
             guard gen == loadGeneration else { return }
             errorMessage = error.localizedDescription
         }
     }
 
-    /// 滚到最后一个可见卡片时自动翻页（用 filtered，筛选态下也能继续加载）。
-    private func loadMoreIfNeeded(current item: SLDramaItem) async {
-        guard !loading, !loadingMore, page < lastPage,
+    private func loadMoreIfNeeded(current item: SLResourceItem) async {
+        guard !loading, !loadingMore, hasMore,
               filtered.last?.id == item.id else { return }
         await load(reset: false)
     }
