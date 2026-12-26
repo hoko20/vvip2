@@ -252,6 +252,12 @@ struct SLResourceDetailView: View {
 
     // MARK: - 加载与提示
 
+    private static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        let ns = error as NSError
+        return ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled
+    }
+
     private func load() async {
         loading = true
         errorMessage = nil
@@ -263,6 +269,7 @@ struct SLResourceDetailView: View {
                 cover = await SLResourceCoverCache.load(key: coverKey, from: url)
             }
         } catch {
+            guard !Self.isCancellation(error) else { return }
             // 详情失败时仍显示列表已有的标题/封面/统计，不整页空白
             detail = SLResourceParser.mapDetail([:], fallback: item,
                                                 aliases: SLResourceParser.mergedAliases(

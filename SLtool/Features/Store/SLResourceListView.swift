@@ -3,7 +3,7 @@ import SwiftUI
 /// APP 资源列表页。
 /// - 顶部分类 Tab 可自定义添加/显隐/排序，每个 Tab 可绑定独立接口。
 /// - 搜索走导航栏 .searchable，刷新 + 设置放右上角 toolbar。
-/// - 加载用「代次计数」+ .task(id:)，切 Tab 或刷新时旧结果不会覆盖新结果。
+/// - 配置版本号 revision 驱动 .task(id:)，配合 loadGeneration 防止旧请求覆盖新结果。
 struct SLResourceListView: View {
     @EnvironmentObject private var theme: AppTheme
     @ObservedObject private var resources = SLResourceStore.shared
@@ -11,7 +11,6 @@ struct SLResourceListView: View {
     @State private var items: [SLResourceItem] = []
     @State private var coverImages: [String: UIImage] = [:]
     @State private var page = 1
-    @State private var lastPage = 1
     @State private var hasMore = false
     @State private var loading = false
     @State private var loadingMore = false
@@ -46,8 +45,12 @@ struct SLResourceListView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if config.showTabs && visibleTabs.count > 1 {
-                tabBar
+            if config.showTabs {
+                if visibleTabs.isEmpty {
+                    noTabHint
+                } else {
+                    tabBar
+                }
             }
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
@@ -71,11 +74,17 @@ struct SLResourceListView: View {
                         }
                         .frame(maxWidth: .infinity).padding(.vertical, 56)
                     } else if filtered.isEmpty && !loading {
-                        VStack(spacing: 8) {
+                        VStack(spacing: 10) {
                             Image(systemName: "tray")
                                 .font(.system(size: 28, weight: .light))
                                 .foregroundStyle(.tertiary)
                             Text("暂无内容").font(.system(size: 13)).foregroundStyle(.secondary)
+                            Button { Task { await load(reset: true) } } label: {
+                                Label("重新加载", systemImage: "arrow.clockwise")
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(theme.accent)
+                            }
+                            .buttonStyle(.plain)
                         }
                         .frame(maxWidth: .infinity).padding(.vertical, 56)
                     } else {
@@ -111,12 +120,25 @@ struct SLResourceListView: View {
                 .accessibilityLabel("资源设置")
             }
         }
-        // 切 Tab 或编辑当前 Tab 接口都只触发一次加载，旧任务自动取消
-        .task(id: currentTab) { await load(reset: true) }
+        // 仅配置版本变化时触发一次加载；切 Tab / 保存接口都由此统一驱动
+        .task(id: resources.revision) { await load(reset: true) }
         .refreshable { await load(reset: true) }
     }
 
     // MARK: - 分类 Tab
+
+    private var noTabHint: some View {
+        HStack(spacing: 8) {
+            Text("暂无启用的分类")
+                .font(.system(size: 12)).foregroundStyle(.secondary)
+            Spacer(minLength: 0)
+            NavigationLink { SLResourceSettingsView() } label: {
+                Text("去添加").font(.system(size: 12, weight: .medium)).foregroundStyle(theme.accent)
+            }
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+        .background(SLTheme.background)
+    }
 
     private var tabBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
@@ -132,6 +154,15 @@ struct SLResourceListView: View {
                     }
                     .buttonStyle(.plain)
                 }
+                NavigationLink { SLResourceSettingsView() } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(theme.accent)
+                        .frame(width: 30, height: 30)
+                        .background(SLTheme.card, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("添加分类")
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
@@ -141,15 +172,15 @@ struct SLResourceListView: View {
 
     private func selectTab(_ tab: SLResourceTab) {
         guard tab.id != config.selectedTabID else { return }
-        resources.select(tab: tab)
+        // 先递增代次再改配置，封堵旧任务取消回调与新配置之间的竞态窗口
         loadGeneration += 1
         items = []
         coverImages = [:]
         page = 1
-        lastPage = 1
         hasMore = false
         errorMessage = nil
-        // .task(id: currentTab) 会唯一触发新 Tab 的加载，避免重复请求
+        resources.select(tab: tab)
+        // revision 变化使 .task(id:) 触发唯一一次新 Tab 加载
     }
 
     // MARK: - 底部加载状态
@@ -290,6 +321,12 @@ struct SLResourceListView: View {
 
     // MARK: - 加载
 
+    private static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        let ns = error as NSError
+        return ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled
+    }
+
     private func load(reset: Bool) async {
         let gen: Int
         if reset {
@@ -314,6 +351,7 @@ struct SLResourceListView: View {
             let result = try await SLResourceService.shared.loadList(page: target,
                                                                      config: config, tab: currentTab)
             guard gen == loadGeneration else { return }
+            errorMessage = nil
             if reset {
                 items = result.items
                 let validKeys = Set(result.items.map(coverKey))
@@ -322,11 +360,12 @@ struct SLResourceListView: View {
                 var seen = Set(items.map(\.id))
                 items += result.items.filter { seen.insert($0.id).inserted }
             }
-            lastPage = result.lastPage
             page = result.currentPage
             hasMore = result.hasMore
         } catch {
             guard gen == loadGeneration else { return }
+            // 切 Tab / 刷新导致的任务取消不是接口错误，不显示红色失败卡
+            guard !Self.isCancellation(error) else { return }
             errorMessage = error.localizedDescription
         }
     }

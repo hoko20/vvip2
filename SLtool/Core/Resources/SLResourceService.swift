@@ -17,8 +17,12 @@ final class SLResourceService {
         let fieldMap: SLFieldMap
     }
 
+    static func effectiveTab(config: SLResourceConfig, tab: SLResourceTab?) -> SLResourceTab? {
+        tab ?? config.tabs.first { $0.id == config.selectedTabID } ?? config.tabs.first
+    }
+
     static func resolve(config: SLResourceConfig, tab: SLResourceTab?) -> Resolved {
-        let t: SLResourceTab? = tab ?? config.tabs.first { $0.id == config.selectedTabID } ?? config.tabs.first
+        let t = effectiveTab(config: config, tab: tab)
         func pick(_ specific: String, _ fallback: String) -> String {
             specific.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? fallback : specific
         }
@@ -35,8 +39,9 @@ final class SLResourceService {
 
     /// 拉一页列表（{id} 与 {category} 在列表请求里都代表分类 ID，兼容老模板）。
     func loadList(page: Int, config: SLResourceConfig, tab: SLResourceTab?) async throws -> SLResourcePage {
-        let r = Self.resolve(config: config, tab: tab)
-        let category = tab?.categoryID ?? ""
+        let t = Self.effectiveTab(config: config, tab: tab)
+        let r = Self.resolve(config: config, tab: t)
+        let category = t?.categoryID ?? ""
         guard let url = expand(r.listTemplate, values: [
             "category": enc(category), "id": enc(category), "page": String(page),
             "sort": enc(r.sort), "token": enc(r.token), "query": ""
@@ -44,7 +49,7 @@ final class SLResourceService {
         let data = try await fetch(url, headers: r.headers, token: r.token)
         let parsed = try SLResourceParser.unwrapList(data)
         let aliases = SLResourceParser.mergedAliases(r.fieldMap) // 每页只算一次
-        let sourceKey = tab?.id ?? "default"
+        let sourceKey = t?.id ?? "default"
         let items = parsed.rows.enumerated().map { index, row in
             SLResourceParser.mapItem(row, sourceKey: sourceKey,
                                      fallbackID: "\(sourceKey)-\(page)-\(index)", aliases: aliases)
@@ -55,13 +60,14 @@ final class SLResourceService {
 
     /// 拉详情；详情模板留空则不请求，直接用列表项字段渲染。
     func loadDetail(item: SLResourceItem, config: SLResourceConfig, tab: SLResourceTab?) async throws -> SLResourceDetail {
-        let r = Self.resolve(config: config, tab: tab)
+        let t = Self.effectiveTab(config: config, tab: tab)
+        let r = Self.resolve(config: config, tab: t)
         let aliases = SLResourceParser.mergedAliases(r.fieldMap)
         guard !r.detailTemplate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return SLResourceParser.mapDetail([:], fallback: item, aliases: aliases)
         }
         guard let url = expand(r.detailTemplate, values: [
-            "category": enc(tab?.categoryID ?? ""), "id": enc(item.id), "page": "1",
+            "category": enc(t?.categoryID ?? ""), "id": enc(item.id), "page": "1",
             "sort": enc(r.sort), "token": enc(r.token), "query": ""
         ]) else { throw SLResourceError.badURL }
         let data = try await fetch(url, headers: r.headers, token: r.token)

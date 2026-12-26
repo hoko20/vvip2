@@ -6,8 +6,13 @@ final class SLResourceStore: ObservableObject {
     private static let storeName = "sl-resource-config"
 
     @Published var config: SLResourceConfig {
-        didSet { persist() }
+        didSet {
+            revision += 1
+            persist()
+        }
     }
+    /// 配置版本号；列表页以它作为 .task(id:)，任何配置修改都只触发一次重新加载。
+    @Published private(set) var revision = 0
 
     private init() {
         var loaded = Store.shared.read(SLResourceConfig.self, from: Self.storeName) ?? SLResourceConfig()
@@ -41,24 +46,35 @@ final class SLResourceStore: ObservableObject {
     }
 
     func select(tab: SLResourceTab) {
-        guard config.selectedTabID != tab.id else { return }
+        guard tab.enabled, config.selectedTabID != tab.id else { return }
         config.selectedTabID = tab.id
     }
 
     func addTab(_ tab: SLResourceTab) {
-        config.tabs.append(tab)
-        config.selectedTabID = tab.id
+        var added = tab
+        added.enabled = true
+        config.tabs.append(added)
+        config.selectedTabID = added.id
     }
 
     func update(tab: SLResourceTab) {
         guard let i = config.tabs.firstIndex(where: { $0.id == tab.id }) else { return }
         config.tabs[i] = tab
+        if !tab.enabled && config.selectedTabID == tab.id,
+           let fallback = config.tabs.first(where: \.enabled) {
+            config.selectedTabID = fallback.id
+        }
+        if !config.tabs.contains(where: { $0.id == config.selectedTabID && $0.enabled }) {
+            config.selectedTabID = config.tabs.first(where: \.enabled)?.id ?? ""
+        }
     }
 
     func remove(tab: SLResourceTab) {
         guard config.tabs.count > 1 else { return }
         config.tabs.removeAll { $0.id == tab.id }
-        if config.selectedTabID == tab.id { config.selectedTabID = config.tabs.first?.id ?? "" }
+        if !config.tabs.contains(where: { $0.id == config.selectedTabID }) {
+            config.selectedTabID = config.tabs.first?.id ?? ""
+        }
     }
 
     func move(tab: SLResourceTab, offset: Int) {
@@ -66,5 +82,11 @@ final class SLResourceStore: ObservableObject {
         let target = i + offset
         guard config.tabs.indices.contains(target) else { return }
         config.tabs.swapAt(i, target)
+    }
+
+    func reset() {
+        var c = SLResourceConfig()
+        c.selectedTabID = c.tabs.first?.id ?? ""
+        config = c
     }
 }
