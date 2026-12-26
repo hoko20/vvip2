@@ -4,9 +4,9 @@ import SwiftUI
 /// 详情模板留空或请求失败时降级为列表项信息，不整页报错。
 struct SLResourceDetailView: View {
     @EnvironmentObject private var theme: AppTheme
-    @ObservedObject private var resources = SLResourceStore.shared
 
     let item: SLResourceItem
+    let spec: SLResourceSpec
 
     @State private var detail: SLResourceDetail?
     @State private var cover: UIImage?
@@ -14,10 +14,6 @@ struct SLResourceDetailView: View {
     @State private var errorMessage: String?
     @State private var toast: String?
 
-    private var config: SLResourceConfig { resources.config }
-    private var currentTab: SLResourceTab? {
-        config.tabs.first { $0.id == config.selectedTabID }
-    }
     private var coverKey: String { "\(item.sourceKey)|\(item.id)" }
 
     var body: some View {
@@ -82,7 +78,7 @@ struct SLResourceDetailView: View {
                     Rectangle().fill(theme.accentSoft)
                         .overlay(Image(systemName: "apps.iphone").font(.system(size: 44)).foregroundStyle(theme.accent.opacity(0.5)))
                 }
-                if config.cardFields.showNotice && !item.subtitle.isEmpty {
+                if spec.display.showNotice && !item.subtitle.isEmpty {
                     Text(item.subtitle)
                         .font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
                         .padding(.horizontal, 9).padding(.vertical, 4)
@@ -97,7 +93,7 @@ struct SLResourceDetailView: View {
                 Text(item.title.isEmpty ? "未命名" : item.title)
                     .font(.system(size: 20, weight: .bold))
                     .foregroundStyle(Color.primary)
-                if config.cardFields.showMark && !item.mark.isEmpty {
+                if spec.display.showMark && !item.mark.isEmpty {
                     SLBadge(text: item.mark, color: theme.accent)
                 }
             }
@@ -210,7 +206,7 @@ struct SLResourceDetailView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
                     ForEach(d.images, id: \.self) { path in
-                        if let url = SLResourceService.mediaURL(path, config: config, tab: currentTab) {
+                        if let url = SLResourceService.mediaURL(path, spec: spec) {
                             AsyncImage(url: url) { phase in
                                 if case .success(let img) = phase {
                                     img.resizable().scaledToFill()
@@ -238,7 +234,7 @@ struct SLResourceDetailView: View {
                         Text(path).font(.system(size: 11, design: .monospaced)).textSelection(.enabled)
                         Spacer()
                         Button {
-                            UIPasteboard.general.string = SLResourceService.mediaURL(path, config: config, tab: currentTab)?.absoluteString ?? path
+                            UIPasteboard.general.string = SLResourceService.mediaURL(path, spec: spec)?.absoluteString ?? path
                             showToast("已复制地址")
                         } label: {
                             Image(systemName: "doc.on.doc").foregroundStyle(theme.accent)
@@ -263,19 +259,18 @@ struct SLResourceDetailView: View {
         errorMessage = nil
         defer { loading = false }
         do {
-            let loaded = try await SLResourceService.shared.loadDetail(item: item, config: config, tab: currentTab)
+            let loaded = try await SLResourceService.shared.loadDetail(item: item, spec: spec)
             detail = loaded
-            if let url = SLResourceService.mediaURL(loaded.cover, config: config, tab: currentTab) {
+            if let url = SLResourceService.mediaURL(loaded.cover, spec: spec) {
                 cover = await SLResourceCoverCache.load(key: coverKey, from: url)
             }
         } catch {
             guard !Self.isCancellation(error) else { return }
             // 详情失败时仍显示列表已有的标题/封面/统计，不整页空白
             detail = SLResourceParser.mapDetail([:], fallback: item,
-                                                aliases: SLResourceParser.mergedAliases(
-                                                    SLResourceService.resolve(config: config, tab: currentTab).fieldMap))
+                                                aliases: SLResourceParser.mergedAliases(spec.parse.fields))
             errorMessage = error.localizedDescription
-            if cover == nil, let url = SLResourceService.mediaURL(item.cover, config: config, tab: currentTab) {
+            if cover == nil, let url = SLResourceService.mediaURL(item.cover, spec: spec) {
                 cover = await SLResourceCoverCache.load(key: coverKey, from: url)
             }
         }

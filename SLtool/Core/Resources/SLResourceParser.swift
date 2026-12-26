@@ -1,7 +1,7 @@
 import Foundation
 
-/// 通用资源接口解析：外层壳探测 + 字段别名映射 + 分页容错。
-/// 不绑定任何单一站点的数据结构，保留原 SLResourceError 作为统一错误类型。
+/// 通用资源接口解析：按 Spec 的根节点、状态码、分页路径与字段映射解包，
+/// 未配置部分回退内置探测规则，不绑定任何单一站点的数据结构。
 enum SLResourceParser {
 
     /// 默认字段别名：按优先级从高到低尝试，覆盖常见资源站 / CMS / REST 接口。
@@ -54,35 +54,35 @@ enum SLResourceParser {
         return result
     }
 
-    // MARK: - 解包
+    // MARK: - 解包（Spec 驱动）
 
-    static func unwrapList(_ data: Data) throws -> (rows: [[String: Any]], page: Int, lastPage: Int, total: Int, hasMore: Bool) {
+    static func unwrapList(_ data: Data, spec: SLResourceSpec) throws -> (rows: [[String: Any]], page: Int, lastPage: Int, total: Int, hasMore: Bool) {
         guard let root = try? JSONSerialization.jsonObject(with: data) else {
             throw SLResourceError.invalidData
         }
-        // 裸数组：直接当单页列表
         if let array = root as? [[String: Any]] {
             return (array, 1, 1, array.count, false)
         }
         guard let dict = root as? [String: Any] else {
             throw SLResourceError.invalidData
         }
-        try validateStatus(dict)
+        try validateStatus(dict, status: spec.parse.status)
 
-        // 命中即停，避免对同一个大数组重复做 cast
+        let paths = spec.parse.rootPaths.isEmpty ? listPaths : spec.parse.rootPaths + listPaths
         var rows: [[String: Any]] = []
-        for path in listPaths {
+        for path in paths {
             if let found = value(at: path, in: dict) as? [[String: Any]] {
                 rows = found
                 break
             }
         }
 
-        let current = intValue(firstValue(in: dict, paths: currentPagePaths)) ?? 1
-        let last = intValue(firstValue(in: dict, paths: lastPagePaths)) ?? current
-        let total = intValue(firstValue(in: dict, paths: totalPaths)) ?? rows.count
+        let p = spec.list.pagination
+        let current = intValue(firstValue(in: dict, paths: nonEmpty([p.pagePath]) + currentPagePaths)) ?? 1
+        let last = intValue(firstValue(in: dict, paths: nonEmpty([p.lastPagePath]) + lastPagePaths)) ?? current
+        let total = intValue(firstValue(in: dict, paths: nonEmpty([p.totalPath]) + totalPaths)) ?? rows.count
         let hasMore: Bool
-        if let rawFlag = firstValue(in: dict, paths: hasMorePaths) {
+        if let rawFlag = firstValue(in: dict, paths: nonEmpty([p.hasMorePath]) + hasMorePaths) {
             hasMore = boolValue(rawFlag) ?? (current < last)
         } else {
             hasMore = current < last
@@ -90,34 +90,94 @@ enum SLResourceParser {
         return (rows, current, max(last, current), total, hasMore)
     }
 
-    static func unwrapDetail(_ data: Data) throws -> [String: Any] {
+    static func unwrapDetail(_ data: Data, spec: SLResourceSpec) throws -> [String: Any] {
         guard let root = try? JSONSerialization.jsonObject(with: data) else {
             throw SLResourceError.invalidData
         }
         guard let dict = root as? [String: Any] else { throw SLResourceError.invalidData }
-        try validateStatus(dict)
-        for path in detailPaths {
+        try validateStatus(dict, status: spec.parse.status)
+        let paths = spec.parse.detailRootPaths.isEmpty ? detailPaths : spec.parse.detailRootPaths + detailPaths
+        for path in paths {
             if let found = value(at: path, in: dict) as? [String: Any] { return found }
         }
         return dict
     }
 
-    /// 状态码容错：只检查常见状态键，且值不在成功集合时才判失败。
-    private static func validateStatus(_ dict: [String: Any]) throws {
-        for key in ["code", "status", "errcode", "error_code"] {
-            guard let raw = dict[key], !isSuccessCode(raw) else { continue }
+    /// 状态码容错：只检查配置的状态键，且值不在成功集合时才判失败。
+    private static func validateStatus(_ dict: [String: Any], status: SLResourceStatusSpec) throws {
+        for key in status.paths {
+            guard let raw = value(at: key, in: dict),
+                  !isSuccessCode(raw, success: status.success) else { continue }
             let msg = (dict["msg"] as? String) ?? (dict["message"] as? String) ?? ""
             throw SLResourceError.apiFailed(msg)
         }
     }
 
-    private static func isSuccessCode(_ raw: Any) -> Bool {
-        if let n = raw as? NSNumber { return [0, 1, 200].contains(n.intValue) }
-        if let i = raw as? Int { return [0, 1, 200].contains(i) }
+    private static func isSuccessCode(_ raw: Any, success: [String]) -> Bool {
+        if let n = raw as? NSNumber { return success.contains(n.stringValue) }
+        if let i = raw as? Int { return success.contains(String(i)) }
         if let s = (raw as? String)?.lowercased() {
-            return ["0", "1", "200", "ok", "success", "true"].contains(s)
+            return success.contains(s) || success.contains(s.lowercased())
         }
         return true
+    }
+
+    // MARK: - 字段探测
+
+    /// 从响应中提取真实键名与分页信息，供设置页点选加入字段映射。
+    static func probe(_ data: Data, spec: SLResourceSpec) throws -> SLResourceProbe {
+        guard let root = try? JSONSerialization.jsonObject(with: data) else {
+            throw SLResourceError.invalidData
+        }
+        let dict = root as? [String: Any]
+        let topKeys = (dict?.keys.sorted() ?? []).filter { $0.count <= 48 }
+
+        var rows: [[String: Any]] = []
+        if let array = root as? [[String: Any]] {
+            rows = array
+        } else if let dict {
+            let paths = spec.parse.rootPaths.isEmpty ? listPaths : spec.parse.rootPaths + listPaths
+            for path in paths {
+                if let found = value(at: path, in: dict) as? [[String: Any]] {
+                    rows = found
+                    break
+                }
+            }
+        }
+        var rowKeys: [String] = []
+        if let first = rows.first {
+            rowKeys = collectKeys(in: first, prefix: "", depth: 0, limit: 60)
+        }
+        let p = spec.list.pagination
+        let current = intValue(firstValue(in: dict ?? [:], paths: nonEmpty([p.pagePath]) + currentPagePaths))
+        let last = intValue(firstValue(in: dict ?? [:], paths: nonEmpty([p.lastPagePath]) + lastPagePaths))
+        let total = intValue(firstValue(in: dict ?? [:], paths: nonEmpty([p.totalPath]) + totalPaths))
+        var info = "本页 \(rows.count) 条"
+        if let current { info += " · 第 \(current) 页" }
+        if let last { info += " / 共 \(last) 页" }
+        if let total { info += " · 总数 \(total)" }
+        return SLResourceProbe(topLevelKeys: topKeys, rowKeys: rowKeys, rowCount: rows.count, pageInfo: info)
+    }
+
+    private static func collectKeys(in dict: [String: Any], prefix: String, depth: Int, limit: Int) -> [String] {
+        guard depth < 3 else { return [] }
+        var out: [String] = []
+        for key in dict.keys.sorted() {
+            if out.count >= limit { break }
+            let path = prefix.isEmpty ? key : "\(prefix).\(key)"
+            let val = dict[key]
+            out.append(path)
+            if let nested = val as? [String: Any] {
+                out += collectKeys(in: nested, prefix: path, depth: depth + 1, limit: limit - out.count)
+            } else if let arr = val as? [Any], let first = arr.first as? [String: Any] {
+                out += collectKeys(in: first, prefix: "\(path).0", depth: depth + 1, limit: limit - out.count)
+            }
+        }
+        return out
+    }
+
+    private static func nonEmpty(_ paths: [String]) -> [String] {
+        paths.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     }
 
     // MARK: - 映射
@@ -201,13 +261,19 @@ enum SLResourceParser {
         return []
     }
 
-    // MARK: - 取值工具
+    // MARK: - 取值工具（点分路径 + 数组下标）
 
     static func value(at path: String, in dict: [String: Any]) -> Any? {
         var current: Any = dict
         for part in path.split(separator: ".") {
-            guard let d = current as? [String: Any], let next = d[String(part)] else { return nil }
-            current = next
+            if let index = Int(part), let array = current as? [Any] {
+                guard array.indices.contains(index) else { return nil }
+                current = array[index]
+            } else if let d = current as? [String: Any], let next = d[String(part)] {
+                current = next
+            } else {
+                return nil
+            }
         }
         return current
     }

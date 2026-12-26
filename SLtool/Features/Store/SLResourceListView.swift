@@ -1,9 +1,7 @@
 import SwiftUI
 
-/// APP 资源列表页。
-/// - 顶部分类 Tab 可自定义添加/显隐/排序，每个 Tab 可绑定独立接口。
-/// - 搜索走导航栏 .searchable，刷新 + 设置放右上角 toolbar。
-/// - 配置版本号 revision 驱动 .task(id:)，配合 loadGeneration 防止旧请求覆盖新结果。
+/// APP 资源列表页：分类 Tab 对应独立 SLResourceSpec，搜索走 .searchable，
+/// 配置版本号 revision 驱动 .task(id:)，配合 loadGeneration 防止旧请求覆盖新结果。
 struct SLResourceListView: View {
     @EnvironmentObject private var theme: AppTheme
     @ObservedObject private var resources = SLResourceStore.shared
@@ -18,14 +16,12 @@ struct SLResourceListView: View {
     @State private var searchText = ""
     @State private var loadGeneration = 0
 
-    private var config: SLResourceConfig { resources.config }
-    private var currentTab: SLResourceTab? {
-        config.tabs.first { $0.id == config.selectedTabID }
-    }
-    private var visibleTabs: [SLResourceTab] { config.tabs.filter(\.enabled) }
+    private var currentSpec: SLResourceSpec { resources.currentSpec ?? SLResourceSpec() }
+    private var visibleSpecs: [SLResourceSpec] { resources.visibleSpecs }
+    private var displayFields: SLCardFields { currentSpec.display }
 
     private func coverKey(_ item: SLResourceItem) -> String {
-        "\(currentTab?.id ?? "default")|\(item.id)"
+        "\(currentSpec.id)|\(item.id)"
     }
 
     private func cover(for item: SLResourceItem) -> UIImage? {
@@ -45,8 +41,8 @@ struct SLResourceListView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            if config.showTabs {
-                if visibleTabs.isEmpty {
+            if resources.showTabs {
+                if visibleSpecs.isEmpty {
                     noTabHint
                 } else {
                     tabBar
@@ -91,7 +87,7 @@ struct SLResourceListView: View {
                         LazyVGrid(columns: [GridItem(.flexible(), spacing: 14),
                                             GridItem(.flexible(), spacing: 14)], spacing: 14) {
                             ForEach(filtered) { item in
-                                NavigationLink { SLResourceDetailView(item: item) } label: {
+                                NavigationLink { SLResourceDetailView(item: item, spec: currentSpec) } label: {
                                     resourceCard(item)
                                 }
                                 .buttonStyle(.plain)
@@ -120,7 +116,6 @@ struct SLResourceListView: View {
                 .accessibilityLabel("资源设置")
             }
         }
-        // 仅配置版本变化时触发一次加载；切 Tab / 保存接口都由此统一驱动
         .task(id: resources.revision) { await load(reset: true) }
         .refreshable { await load(reset: true) }
     }
@@ -143,10 +138,10 @@ struct SLResourceListView: View {
     private var tabBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                ForEach(visibleTabs) { tab in
-                    let selected = tab.id == config.selectedTabID
-                    Button { selectTab(tab) } label: {
-                        Text(tab.title.isEmpty ? "未命名" : tab.title)
+                ForEach(visibleSpecs) { spec in
+                    let selected = spec.id == resources.selectedSpecID
+                    Button { selectSpec(spec) } label: {
+                        Text(spec.name.isEmpty ? "未命名" : spec.name)
                             .font(.system(size: 13, weight: selected ? .semibold : .regular))
                             .foregroundStyle(selected ? Color.white : Color.primary)
                             .padding(.horizontal, 14).padding(.vertical, 8)
@@ -170,17 +165,15 @@ struct SLResourceListView: View {
         .background(SLTheme.background)
     }
 
-    private func selectTab(_ tab: SLResourceTab) {
-        guard tab.id != config.selectedTabID else { return }
-        // 先递增代次再改配置，封堵旧任务取消回调与新配置之间的竞态窗口
+    private func selectSpec(_ spec: SLResourceSpec) {
+        guard spec.id != resources.selectedSpecID else { return }
         loadGeneration += 1
         items = []
         coverImages = [:]
         page = 1
         hasMore = false
         errorMessage = nil
-        resources.select(tab: tab)
-        // revision 变化使 .task(id:) 触发唯一一次新 Tab 加载
+        resources.select(spec: spec)
     }
 
     // MARK: - 底部加载状态
@@ -253,7 +246,7 @@ struct SLResourceListView: View {
                 LinearGradient(colors: [.black.opacity(0.40), .clear],
                                startPoint: .top, endPoint: .bottom)
 
-                if config.cardFields.showNotice && !item.subtitle.isEmpty {
+                if displayFields.showNotice && !item.subtitle.isEmpty {
                     Text(item.subtitle)
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.white)
@@ -276,14 +269,14 @@ struct SLResourceListView: View {
                     .frame(maxWidth: .infinity, minHeight: 36, alignment: .topLeading)
 
                 HStack(spacing: 10) {
-                    if config.cardFields.showViews {
+                    if displayFields.showViews {
                         statChip(systemImage: "eye", value: item.views)
                     }
-                    if config.cardFields.showDownloads {
+                    if displayFields.showDownloads {
                         statChip(systemImage: "arrow.down.to.line", value: item.downloads)
                     }
                     Spacer(minLength: 0)
-                    if config.cardFields.showTime && !item.updatedAt.isEmpty {
+                    if displayFields.showTime && !item.updatedAt.isEmpty {
                         Text(item.updatedAt)
                             .font(.system(size: 9.5))
                             .foregroundStyle(.tertiary)
@@ -304,7 +297,7 @@ struct SLResourceListView: View {
         .task {
             let key = coverKey(item)
             guard coverImages[key] == nil, SLResourceCoverCache.cached(key: key) == nil,
-                  let url = SLResourceService.mediaURL(item.cover, config: config, tab: currentTab) else { return }
+                  let url = SLResourceService.mediaURL(item.cover, spec: currentSpec) else { return }
             let img = await SLResourceCoverCache.load(key: key, from: url)
             if let img { coverImages[key] = img }
         }
@@ -348,8 +341,7 @@ struct SLResourceListView: View {
 
         let target = reset ? 1 : page + 1
         do {
-            let result = try await SLResourceService.shared.loadList(page: target,
-                                                                     config: config, tab: currentTab)
+            let result = try await SLResourceService.shared.loadList(page: target, spec: currentSpec)
             guard gen == loadGeneration else { return }
             errorMessage = nil
             if reset {
@@ -360,11 +352,10 @@ struct SLResourceListView: View {
                 var seen = Set(items.map(\.id))
                 items += result.items.filter { seen.insert($0.id).inserted }
             }
-            page = result.currentPage
+            page = target
             hasMore = result.hasMore
         } catch {
             guard gen == loadGeneration else { return }
-            // 切 Tab / 刷新导致的任务取消不是接口错误，不显示红色失败卡
             guard !Self.isCancellation(error) else { return }
             errorMessage = error.localizedDescription
         }

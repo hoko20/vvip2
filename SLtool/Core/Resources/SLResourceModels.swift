@@ -49,6 +49,21 @@ struct SLCardFields: Codable {
     var showTime = true
     var showNotice = true
     var showMark = true
+
+    enum CodingKeys: String, CodingKey {
+        case showViews, showDownloads, showTime, showNotice, showMark
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        showViews = c.slDecode(Bool.self, forKey: .showViews, default: true)
+        showDownloads = c.slDecode(Bool.self, forKey: .showDownloads, default: true)
+        showTime = c.slDecode(Bool.self, forKey: .showTime, default: true)
+        showNotice = c.slDecode(Bool.self, forKey: .showNotice, default: true)
+        showMark = c.slDecode(Bool.self, forKey: .showMark, default: true)
+    }
 }
 
 /// 单个分类 Tab；留空的覆盖项继承全局配置，因此一个 Tab 可以完全指向另一个接口/站点。
@@ -105,6 +120,92 @@ struct SLFieldMap: Codable, Hashable {
     var links: [String] = []
     var images: [String] = []
     var files: [String] = []
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, cover, subtitle, mark, createdAt, updatedAt, views, downloads
+        case content, links, images, files
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = c.slDecode([String].self, forKey: .id, default: [])
+        title = c.slDecode([String].self, forKey: .title, default: [])
+        cover = c.slDecode([String].self, forKey: .cover, default: [])
+        subtitle = c.slDecode([String].self, forKey: .subtitle, default: [])
+        mark = c.slDecode([String].self, forKey: .mark, default: [])
+        createdAt = c.slDecode([String].self, forKey: .createdAt, default: [])
+        updatedAt = c.slDecode([String].self, forKey: .updatedAt, default: [])
+        views = c.slDecode([String].self, forKey: .views, default: [])
+        downloads = c.slDecode([String].self, forKey: .downloads, default: [])
+        content = c.slDecode([String].self, forKey: .content, default: [])
+        links = c.slDecode([String].self, forKey: .links, default: [])
+        images = c.slDecode([String].self, forKey: .images, default: [])
+        files = c.slDecode([String].self, forKey: .files, default: [])
+    }
+
+    /// 字段名与显示名，供设置页字段探测点选使用。
+    struct FieldDef: Identifiable, Hashable {
+        let key: String
+        let label: String
+        var id: String { key }
+    }
+
+    static let editableFields: [FieldDef] = [
+        FieldDef(key: "id", label: "条目 ID"),
+        FieldDef(key: "title", label: "标题"),
+        FieldDef(key: "cover", label: "封面"),
+        FieldDef(key: "subtitle", label: "副标题 / 角标"),
+        FieldDef(key: "mark", label: "标记"),
+        FieldDef(key: "createdAt", label: "创建时间"),
+        FieldDef(key: "updatedAt", label: "更新时间"),
+        FieldDef(key: "views", label: "浏览数"),
+        FieldDef(key: "downloads", label: "下载数"),
+        FieldDef(key: "content", label: "说明内容"),
+        FieldDef(key: "links", label: "链接列表"),
+        FieldDef(key: "images", label: "截图"),
+        FieldDef(key: "files", label: "文件")
+    ]
+
+    func paths(for key: String) -> [String] {
+        switch key {
+        case "id": return id
+        case "title": return title
+        case "cover": return cover
+        case "subtitle": return subtitle
+        case "mark": return mark
+        case "createdAt": return createdAt
+        case "updatedAt": return updatedAt
+        case "views": return views
+        case "downloads": return downloads
+        case "content": return content
+        case "links": return links
+        case "images": return images
+        case "files": return files
+        default: return []
+        }
+    }
+
+    mutating func append(_ path: String, for key: String) {
+        guard !path.isEmpty, !paths(for: key).contains(path) else { return }
+        switch key {
+        case "id": id.insert(path, at: 0)
+        case "title": title.insert(path, at: 0)
+        case "cover": cover.insert(path, at: 0)
+        case "subtitle": subtitle.insert(path, at: 0)
+        case "mark": mark.insert(path, at: 0)
+        case "createdAt": createdAt.insert(path, at: 0)
+        case "updatedAt": updatedAt.insert(path, at: 0)
+        case "views": views.insert(path, at: 0)
+        case "downloads": downloads.insert(path, at: 0)
+        case "content": content.insert(path, at: 0)
+        case "links": links.insert(path, at: 0)
+        case "images": images.insert(path, at: 0)
+        case "files": files.insert(path, at: 0)
+        default: break
+        }
+    }
 }
 
 /// 统一列表项模型，与具体接口字段解耦。
