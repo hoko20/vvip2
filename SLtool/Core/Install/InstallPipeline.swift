@@ -577,7 +577,9 @@ final class InstallPipeline: ObservableObject {
                     // 带 application-groups，LiveProcess.appex 就拿不到共享容器。
                     // 失败不阻断主流程：老账号可能没有创建 App Group 的权限，
                     // 这时只是多任务不可用，容器本身照常跑。
-                    if isSelfSign {
+                    // 导入自身 IPA 选「保留扩展」时同样要保证 App Group 已关联，
+                    // 否则 LiveProcess.appex 拿不到共享容器，多任务窗口会秒退。
+                    if isSelfSign || target.bundleIdentifier == Bundle.main.bundleIdentifier {
                         do {
                             let group = try await ProvisioningService.shared.ensureAppGroup(appID: appID,
                                                                                            team: account.team,

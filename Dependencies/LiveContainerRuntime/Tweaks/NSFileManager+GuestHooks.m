@@ -42,19 +42,36 @@ void NSFMGuestHooksInit(void) {
 @implementation NSFileManager(LiveContainerHooks)
 
 - (nullable NSURL *)hook_containerURLForSecurityApplicationGroupIdentifier:(NSString *)groupIdentifier {
-    if([groupIdentifier isEqualToString:[NSClassFromString(@"LCSharedUtils") appGroupID]]) {
-        return [NSURL fileURLWithPath: NSUserDefaults.lcAppGroupPath];
+    // 自签重签后宿主 / appex 可能都没有真实 App Group entitlement：
+    // 此时 LCSharedUtils.appGroupID 仍会按 bundle id 推导出一个名字，但
+    // NSUserDefaults.lcAppGroupPath 是 nil。旧代码只比名字就调用
+    // [NSURL fileURLWithPath:nil]，guest 一进 main 就抛 NSInvalidArgumentException
+    // 崩溃（表现为多任务窗口闪一下就关）。只有在确实拿到共享路径时才走真实分支。
+    NSString *sharedGroup = [NSClassFromString(@"LCSharedUtils") appGroupID];
+    NSString *providedPath = NSUserDefaults.lcAppGroupPath;
+    if (sharedGroup.length > 0 && providedPath.length > 0 &&
+        [groupIdentifier isEqualToString:sharedGroup]) {
+        return [NSURL fileURLWithPath:providedPath];
     }
+    NSString *safeGroup = groupIdentifier.length > 0 ? groupIdentifier : @"Unknown";
+    const char *homeEnv = getenv("HOME");
+    NSString *homeEnvPath = (homeEnv && homeEnv[0]) ? @(homeEnv) : nil;
+    const char *lcHomeEnv = getenv("LC_HOME_PATH");
+    NSString *lcHomePath = (lcHomeEnv && lcHomeEnv[0]) ? @(lcHomeEnv) : nil;
     NSURL *result;
-    if(isolateAppGroup) {
-        NSString *homePath = extensionParentContainerPath ?: @(getenv("HOME"));
-        result = [NSURL fileURLWithPath:[NSString stringWithFormat:@"%@/LCAppGroup/%@", homePath, groupIdentifier]];
-    } else if (NSUserDefaults.lcAppGroupPath){
-        result = [NSURL fileURLWithPath:[NSString stringWithFormat:@"%@/LiveContainer/Data/AppGroup/%@", NSUserDefaults.lcAppGroupPath, groupIdentifier]];
+    if (isolateAppGroup) {
+        NSString *homePath = extensionParentContainerPath ?: homeEnvPath ?: NSHomeDirectory();
+        result = [NSURL fileURLWithPath:[NSString stringWithFormat:@"%@/LCAppGroup/%@", homePath, safeGroup]];
+    } else if (providedPath.length > 0) {
+        result = [NSURL fileURLWithPath:[NSString stringWithFormat:@"%@/LiveContainer/Data/AppGroup/%@", providedPath, safeGroup]];
     } else {
-        result = [NSURL fileURLWithPath:[NSString stringWithFormat:@"%s/Documents/Data/AppGroup/%@", getenv("LC_HOME_PATH"), groupIdentifier]];
+        NSString *homePath = lcHomePath ?: homeEnvPath ?: NSHomeDirectory();
+        result = [NSURL fileURLWithPath:[NSString stringWithFormat:@"%@/Documents/Data/AppGroup/%@", homePath, safeGroup]];
     }
-    [NSFileManager.defaultManager createDirectoryAtURL:[result URLByAppendingPathComponent:@"Library/Caches"] withIntermediateDirectories:YES attributes:nil error:nil];
+    if (result) {
+        [NSFileManager.defaultManager createDirectoryAtURL:[result URLByAppendingPathComponent:@"Library/Caches"]
+                               withIntermediateDirectories:YES attributes:nil error:nil];
+    }
     return result;
 }
 

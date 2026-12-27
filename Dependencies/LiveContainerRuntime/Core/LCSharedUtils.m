@@ -60,11 +60,16 @@ NSString* FBSOpenApplicationOptionKeyPayloadURL = @"__PayloadURL";
     // 免费账号描述文件不含 App Group，返回字面量 "Unknown" 会拿到一个不共享的 suite。
     static NSString *appGroupID = nil;
     dispatch_once(&once, ^{
-        NSArray* possibleAppGroups = @[
+        NSString *teamID = [self teamIdentifier] ?: @"";
+        // 免费账号 Portal 要求 group 以 group.<TeamID>. 开头，ProvisioningService
+        // 创建的就是 group.<TeamID>.com.hoko20.SLtool；旧候选列表漏了它，导致
+        // 宿主与 appex 明明有真实 App Group 却对不上名字。
+        NSMutableArray *possibleAppGroups = [NSMutableArray arrayWithObjects:
             @"group.com.hoko20.SLtool",
-            [@"group.com.SideStore.SideStore" stringByAppendingPathExtension:[self teamIdentifier]],
-            [@"group.com.rileytestut.AltStore" stringByAppendingPathExtension:[self teamIdentifier]]
-        ];
+            [NSString stringWithFormat:@"group.%@.com.hoko20.SLtool", teamID],
+            [@"group.com.SideStore.SideStore" stringByAppendingPathExtension:teamID],
+            [@"group.com.rileytestut.AltStore" stringByAppendingPathExtension:teamID],
+            nil];
         
         // we prefer app groups with "Apps" in it, which indicate this app group is actually used by the store.
         for (NSString *group in possibleAppGroups) {

@@ -52,6 +52,16 @@ NSDictionary* prepareGuestPlugInConfig(NSBundle* guestBundle, NSError** errorOut
     }
 
 
+    // 宿主进程的 LCBootstrap 全局变量 lcAppGroupPath 未初始化，直接透传会变成空串；
+    // 这里补一次宿主真实可达的 App Group 路径探测，拿不到时 guest 会走容器内模拟路径。
+    NSString *slHostAppGroupPath = NSUserDefaults.lcAppGroupPath;
+    if (slHostAppGroupPath.length == 0) {
+        NSString *slGroup = [LCSharedUtils appGroupID];
+        if (slGroup.length > 0) {
+            slHostAppGroupPath = [[NSFileManager.defaultManager containerURLForSecurityApplicationGroupIdentifier:slGroup] path];
+        }
+    }
+
     NSDictionary *envelope = @{
             @"bundlePath": guestBundle.bundlePath,
             @"appBundlePath": guestExtensionsAppURL.path,
@@ -59,7 +69,7 @@ NSDictionary* prepareGuestPlugInConfig(NSBundle* guestBundle, NSError** errorOut
             @"bookmarks": bookmarks,
             @"guestAppInfo": NSUserDefaults.guestAppInfo ?: @{},
             @"guestContainerInfo": NSUserDefaults.guestContainerInfo ?: @{},
-            @"appGroupPath": NSUserDefaults.lcAppGroupPath ?: @"",
+            @"appGroupPath": slHostAppGroupPath ?: @"",
             @"parentContainerPath": guestExtensionsContainerURL.path,
             @"lcHomePath": @(getenv("LC_HOME_PATH")),
             // 上游靠 App Group 让 appex 隐式读到 shared defaults 里的证书密码。

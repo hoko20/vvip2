@@ -654,6 +654,12 @@ static void SLGuestStartupHook(void) {
     if (hostBundleID.length > 0) {
         [suites addObject:[@"group" stringByAppendingPathExtension:hostBundleID]];
     }
+    // ProvisioningService 按免费账号规则创建的 App Group 是 group.<TeamID>.com.hoko20.SLtool，
+    // 与上面两个候选都不同，一并写入，确保重签后宿主 / appex 都能读到密码。
+    NSString *teamID = [LCSharedUtils teamIdentifier];
+    if (teamID.length > 0) {
+        [suites addObject:[NSString stringWithFormat:@"group.%@.com.hoko20.SLtool", teamID]];
+    }
     for (NSString *suite in suites) {
         NSUserDefaults *ud = [[NSUserDefaults alloc] initWithSuiteName:suite];
         if (!ud) continue;

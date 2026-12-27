@@ -102,6 +102,11 @@ static void SLDumpGuestJournalTail(NSString *dataUUID) {
         NSString *derived = [@"group" stringByAppendingPathExtension:hostBundleID];
         if (![groups containsObject:derived]) [groups addObject:derived];
     }
+    NSString *teamID = [LCSharedUtils teamIdentifier];
+    if (teamID.length > 0) {
+        NSString *portalGroup = [NSString stringWithFormat:@"group.%@.com.hoko20.SLtool", teamID];
+        if (![groups containsObject:portalGroup]) [groups addObject:portalGroup];
+    }
     for (NSString *g in groups) {
         NSURL *u = [fm containerURLForSecurityApplicationGroupIdentifier:g];
         if (!u) {
