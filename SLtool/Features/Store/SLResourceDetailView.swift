@@ -89,7 +89,8 @@ struct SLResourceDetailView: View {
                         .padding(12)
                 }
             }
-            .frame(maxWidth: .infinity, height: 190)
+            .frame(maxWidth: .infinity)
+            .frame(height: 190)
             .clipped()
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
 

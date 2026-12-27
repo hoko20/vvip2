@@ -271,7 +271,8 @@ struct SLResourceListView: View {
                         .padding(8)
                 }
             }
-            .frame(maxWidth: .infinity, height: 118)
+            .frame(maxWidth: .infinity)
+            .frame(height: 118)
             .clipped()
             .clipShape(UnevenRoundedRectangle(topLeadingRadius: 18,
                                               topTrailingRadius: 18,
