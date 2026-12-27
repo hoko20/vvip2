@@ -71,28 +71,32 @@ struct SLResourceDetailView: View {
 
     private var hero: some View {
         VStack(alignment: .leading, spacing: 10) {
-            ZStack(alignment: .bottomLeading) {
-                if let image = cover ?? SLResourceCoverCache.cached(key: coverKey) {
-                    Image(uiImage: image).resizable().scaledToFill()
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    Rectangle().fill(theme.accentSoft)
-                        .overlay(Image(systemName: "apps.iphone").font(.system(size: 44)).foregroundStyle(theme.accent.opacity(0.5)))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+            Rectangle()
+                .fill(theme.accentSoft)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .overlay {
+                    if let image = cover ?? SLResourceCoverCache.cached(key: coverKey) {
+                        Image(uiImage: image).resizable().scaledToFill()
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .clipped()
+                    } else {
+                        Image(systemName: "apps.iphone").font(.system(size: 44)).foregroundStyle(theme.accent.opacity(0.5))
+                    }
                 }
-                if spec.display.showNotice && !item.subtitle.isEmpty {
-                    Text(item.subtitle)
-                        .font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
-                        .lineLimit(1)
-                        .padding(.horizontal, 9).padding(.vertical, 4)
-                        .background(Color.black.opacity(0.55), in: Capsule())
-                        .padding(12)
+                .overlay(alignment: .bottomLeading) {
+                    if spec.display.showNotice && !item.subtitle.isEmpty {
+                        Text(item.subtitle)
+                            .font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
+                            .lineLimit(1)
+                            .padding(.horizontal, 9).padding(.vertical, 4)
+                            .background(Color.black.opacity(0.55), in: Capsule())
+                            .padding(12)
+                    }
                 }
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 190)
-            .clipped()
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .frame(maxWidth: .infinity)
+                .frame(height: 190)
+                .clipped()
+                .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
 
             HStack(alignment: .firstTextBaseline) {
                 Text(item.title.isEmpty ? "未命名" : item.title)

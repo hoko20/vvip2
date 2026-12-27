@@ -1,6 +1,8 @@
 import SwiftUI
 
 /// APP 资源列表页：分类 Tab 对应独立 SLResourceSpec，搜索走 .searchable。
+/// 布局用手工两列 HStack 分行（不依赖 LazyVGrid 的列宽猜测），封面图放在 overlay 中，
+/// 图片原始像素尺寸不参与列宽计算，彻底避免卡片横向漂移/裁切。
 /// 所有加载入口统一走 startLoad（串行取消 + generation 校验），避免切 Tab / 开关 Tab 栏 / 下拉刷新时竞态。
 struct SLResourceListView: View {
     @EnvironmentObject private var theme: AppTheme
@@ -42,6 +44,14 @@ struct SLResourceListView: View {
         }
     }
 
+    /// 两列手工分行：每行最多两个卡片，宽度由 HStack 等分，绝不受图片理想宽度影响。
+    private var cardRows: [[SLResourceItem]] {
+        guard !filtered.isEmpty else { return [] }
+        return stride(from: 0, to: filtered.count, by: 2).map { i in
+            Array(filtered[i..<min(i + 2, filtered.count)])
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             if resources.showTabs {
@@ -52,9 +62,11 @@ struct SLResourceListView: View {
                 }
             }
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    if let errorMessage {
+                VStack(alignment: .leading, spacing: 14) {
+                    if let errorMessage, items.isEmpty {
                         errorCard(errorMessage)
+                    } else if let errorMessage {
+                        inlineError(errorMessage)
                     }
 
                     if loading && items.isEmpty {
@@ -67,16 +79,16 @@ struct SLResourceListView: View {
                         VStack(spacing: 8) {
                             Image(systemName: "magnifyingglass")
                                 .font(.system(size: 28, weight: .light))
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(Color.primary.opacity(0.35))
                             Text("没有匹配的结果").font(.system(size: 13)).foregroundStyle(.secondary)
-                            Text("试试其它关键词").font(.system(size: 11)).foregroundStyle(.tertiary)
+                            Text("试试其它关键词").font(.system(size: 11)).foregroundStyle(Color.primary.opacity(0.35))
                         }
                         .frame(maxWidth: .infinity).padding(.vertical, 56)
                     } else if filtered.isEmpty && !loading {
                         VStack(spacing: 10) {
                             Image(systemName: "tray")
                                 .font(.system(size: 28, weight: .light))
-                                .foregroundStyle(.tertiary)
+                                .foregroundStyle(Color.primary.opacity(0.35))
                             Text("暂无内容").font(.system(size: 13)).foregroundStyle(.secondary)
                             Button { startLoad(reset: true) } label: {
                                 Label("重新加载", systemImage: "arrow.clockwise")
@@ -87,18 +99,23 @@ struct SLResourceListView: View {
                         }
                         .frame(maxWidth: .infinity).padding(.vertical, 56)
                     } else {
-                        LazyVGrid(columns: [
-                            GridItem(.flexible(minimum: 0, maximum: .infinity), spacing: 12),
-                            GridItem(.flexible(minimum: 0, maximum: .infinity), spacing: 12)
-                        ], spacing: 14) {
-                            ForEach(filtered) { item in
-                                NavigationLink { SLResourceDetailView(item: item, spec: currentSpec) } label: {
-                                    resourceCard(item)
+                        ForEach(Array(cardRows.enumerated()), id: \.offset) { _, row in
+                            HStack(alignment: .top, spacing: 12) {
+                                ForEach(row) { item in
+                                    NavigationLink {
+                                        SLResourceDetailView(item: item, spec: currentSpec)
+                                    } label: {
+                                        resourceCard(item)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .task { await loadMoreIfNeeded(current: item) }
                                 }
-                                .buttonStyle(.plain)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .task { await loadMoreIfNeeded(current: item) }
+                                if row.count == 1 {
+                                    Color.clear.frame(maxWidth: .infinity)
+                                }
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         loadMoreFooter
                     }
@@ -145,7 +162,8 @@ struct SLResourceListView: View {
                 Text("去添加").font(.system(size: 12, weight: .medium)).foregroundStyle(theme.accent)
             }
         }
-        .padding(.horizontal, 16).padding(.vertical, 10)
+        .padding(.horizontal, 16)
+        .frame(height: 44)
         .background(SLTheme.background)
     }
 
@@ -158,8 +176,12 @@ struct SLResourceListView: View {
                         Text(spec.name.isEmpty ? "未命名" : spec.name)
                             .font(.system(size: 13, weight: selected ? .semibold : .regular))
                             .foregroundStyle(selected ? Color.white : Color.primary)
+                            .lineLimit(1)
                             .padding(.horizontal, 14).padding(.vertical, 8)
                             .background(selected ? theme.accent : SLTheme.card, in: Capsule())
+                            .overlay(
+                                Capsule().stroke(Color.primary.opacity(selected ? 0 : 0.08), lineWidth: 0.5)
+                            )
                     }
                     .buttonStyle(.plain)
                 }
@@ -169,14 +191,21 @@ struct SLResourceListView: View {
                         .foregroundStyle(theme.accent)
                         .frame(width: 30, height: 30)
                         .background(SLTheme.card, in: Capsule())
+                        .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.5))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("添加分类")
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        // 显式高度，避免横向 ScrollView 在 VStack 中高度塌陷导致 Tab 栏空白不可见
+        .frame(height: 50)
         .background(SLTheme.background)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(Color.primary.opacity(0.06)).frame(height: 0.5)
+        }
     }
 
     private func selectSpec(_ spec: SLResourceSpec) {
@@ -207,7 +236,7 @@ struct SLResourceListView: View {
             .buttonStyle(.plain)
         } else if !items.isEmpty && searchText.isEmpty {
             Text("已加载全部 · 共 \(items.count) 个")
-                .font(.system(size: 11)).foregroundStyle(.tertiary)
+                .font(.system(size: 11)).foregroundStyle(Color.primary.opacity(0.35))
                 .frame(maxWidth: .infinity).padding(.vertical, 10)
         }
     }
@@ -233,50 +262,29 @@ struct SLResourceListView: View {
         .frame(maxWidth: .infinity)
     }
 
+    private func inlineError(_ message: String) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11))
+                .foregroundStyle(SLTheme.danger)
+            Text(message).font(.system(size: 11)).foregroundStyle(SLTheme.danger).lineLimit(1)
+            Spacer(minLength: 0)
+            Button { startLoad(reset: true) } label: {
+                Text("重试").font(.system(size: 11, weight: .medium)).foregroundStyle(theme.accent)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10).padding(.vertical, 8)
+        .frame(maxWidth: .infinity)
+        .background(SLTheme.danger.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
     // MARK: - 卡片
 
     @ViewBuilder
     private func resourceCard(_ item: SLResourceItem) -> some View {
         VStack(alignment: .leading, spacing: 0) {
-            ZStack(alignment: .topLeading) {
-                Group {
-                    if let image = cover(for: item) {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFill()
-                    } else {
-                        LinearGradient(
-                            colors: [theme.accent.opacity(0.30), theme.accent.opacity(0.08)],
-                            startPoint: .topLeading, endPoint: .bottomTrailing
-                        )
-                        .overlay {
-                            Image(systemName: "apps.iphone")
-                                .font(.system(size: 28, weight: .light))
-                                .foregroundStyle(theme.accent.opacity(0.55))
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                LinearGradient(colors: [.black.opacity(0.40), .clear],
-                               startPoint: .top, endPoint: .bottom)
-
-                if displayFields.showNotice && !item.subtitle.isEmpty {
-                    Text(item.subtitle)
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .lineLimit(1)
-                        .padding(.horizontal, 8).padding(.vertical, 4)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .padding(8)
-                }
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 118)
-            .clipped()
-            .clipShape(UnevenRoundedRectangle(topLeadingRadius: 18,
-                                              topTrailingRadius: 18,
-                                              style: .continuous))
+            coverArea(item)
 
             VStack(alignment: .leading, spacing: 7) {
                 Text(item.title.isEmpty ? "未命名" : item.title)
@@ -296,7 +304,7 @@ struct SLResourceListView: View {
                     if displayFields.showTime && !item.updatedAt.isEmpty {
                         Text(item.updatedAt)
                             .font(.system(size: 9.5))
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(Color.primary.opacity(0.35))
                             .lineLimit(1)
                     }
                 }
@@ -325,6 +333,50 @@ struct SLResourceListView: View {
             }
             coverImages[key] = img
         }
+    }
+
+    /// 封面基准是 Rectangle（理想宽度 0），图片只作为 overlay 绘制，
+    /// 因此 UIImage 的原始像素宽度不会参与父级列宽计算。
+    private func coverArea(_ item: SLResourceItem) -> some View {
+        Rectangle()
+            .fill(
+                LinearGradient(colors: [theme.accent.opacity(0.30), theme.accent.opacity(0.08)],
+                               startPoint: .topLeading, endPoint: .bottomTrailing)
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay {
+                if let image = cover(for: item) {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
+                } else {
+                    Image(systemName: "apps.iphone")
+                        .font(.system(size: 28, weight: .light))
+                        .foregroundStyle(theme.accent.opacity(0.55))
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                LinearGradient(colors: [.black.opacity(0.32), .clear],
+                               startPoint: .top, endPoint: .bottom)
+            }
+            .overlay(alignment: .topLeading) {
+                if displayFields.showNotice && !item.subtitle.isEmpty {
+                    Text(item.subtitle)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                        .padding(.horizontal, 8).padding(.vertical, 4)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .padding(8)
+                }
+            }
+            .frame(height: 118)
+            .clipped()
+            .clipShape(UnevenRoundedRectangle(topLeadingRadius: 18,
+                                              topTrailingRadius: 18,
+                                              style: .continuous))
     }
 
     private func statChip(systemImage: String, value: Int) -> some View {
