@@ -85,7 +85,7 @@ struct SLResourceSettingsView: View {
                         HStack(spacing: 10) {
                             Image(systemName: spec.id == resources.selectedSpecID ? "checkmark.circle.fill" : "circle")
                                 .font(.system(size: 15))
-                                .foregroundStyle(spec.id == resources.selectedSpecID ? SLTheme.accent : .tertiary)
+                                .foregroundStyle(spec.id == resources.selectedSpecID ? SLTheme.accent : Color.primary.opacity(0.35))
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(spec.name.isEmpty ? "未命名" : spec.name)
                                     .font(.system(size: 13, weight: spec.id == resources.selectedSpecID ? .semibold : .regular))

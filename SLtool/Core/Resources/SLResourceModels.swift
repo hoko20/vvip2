@@ -43,7 +43,7 @@ struct SLResourceConfig: Codable {
     }
 }
 
-struct SLCardFields: Codable {
+struct SLCardFields: Codable, Hashable {
     var showViews = true
     var showDownloads = true
     var showTime = true
