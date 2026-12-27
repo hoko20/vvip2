@@ -32,8 +32,9 @@ final class SLResourceStore: ObservableObject {
             showTabs = saved.showTabs
         } else if let legacy = Store.shared.read(SLResourceConfig.self, from: Self.legacyName) {
             let migrated = SLResourceSpecImporter.migrate(config: legacy)
-            specs = migrated.isEmpty ? [SLResourceSpec.makeDefault()] : migrated
-            selectedSpecID = specs.first?.id ?? ""
+            let resolvedSpecs = migrated.isEmpty ? [SLResourceSpec.makeDefault()] : migrated
+            specs = resolvedSpecs
+            selectedSpecID = resolvedSpecs.first?.id ?? ""
             showTabs = legacy.showTabs
         } else {
             let def = SLResourceSpec.makeDefault()
