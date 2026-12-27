@@ -74,19 +74,23 @@ struct SLResourceDetailView: View {
             ZStack(alignment: .bottomLeading) {
                 if let image = cover ?? SLResourceCoverCache.cached(key: coverKey) {
                     Image(uiImage: image).resizable().scaledToFill()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     Rectangle().fill(theme.accentSoft)
                         .overlay(Image(systemName: "apps.iphone").font(.system(size: 44)).foregroundStyle(theme.accent.opacity(0.5)))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 if spec.display.showNotice && !item.subtitle.isEmpty {
                     Text(item.subtitle)
                         .font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
+                        .lineLimit(1)
                         .padding(.horizontal, 9).padding(.vertical, 4)
                         .background(Color.black.opacity(0.55), in: Capsule())
                         .padding(12)
                 }
             }
-            .frame(height: 190)
+            .frame(maxWidth: .infinity, height: 190)
+            .clipped()
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
 
             HStack(alignment: .firstTextBaseline) {

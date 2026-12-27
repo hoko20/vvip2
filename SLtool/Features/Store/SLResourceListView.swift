@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// APP 资源列表页：分类 Tab 对应独立 SLResourceSpec，搜索走 .searchable，
-/// 配置版本号 revision 驱动 .task(id:)，配合 loadGeneration 防止旧请求覆盖新结果。
+/// APP 资源列表页：分类 Tab 对应独立 SLResourceSpec，搜索走 .searchable。
+/// 所有加载入口统一走 startLoad（串行取消 + generation 校验），避免切 Tab / 开关 Tab 栏 / 下拉刷新时竞态。
 struct SLResourceListView: View {
     @EnvironmentObject private var theme: AppTheme
     @ObservedObject private var resources = SLResourceStore.shared
@@ -15,6 +15,9 @@ struct SLResourceListView: View {
     @State private var errorMessage: String?
     @State private var searchText = ""
     @State private var loadGeneration = 0
+    @State private var lastStartedRevision = -1
+    @State private var loadedSpecID = ""
+    @State private var loadTask: Task<Void, Never>?
 
     private var currentSpec: SLResourceSpec { resources.currentSpec ?? SLResourceSpec() }
     private var visibleSpecs: [SLResourceSpec] { resources.visibleSpecs }
@@ -75,7 +78,7 @@ struct SLResourceListView: View {
                                 .font(.system(size: 28, weight: .light))
                                 .foregroundStyle(.tertiary)
                             Text("暂无内容").font(.system(size: 13)).foregroundStyle(.secondary)
-                            Button { Task { await load(reset: true) } } label: {
+                            Button { startLoad(reset: true) } label: {
                                 Label("重新加载", systemImage: "arrow.clockwise")
                                     .font(.system(size: 12, weight: .medium))
                                     .foregroundStyle(theme.accent)
@@ -84,19 +87,23 @@ struct SLResourceListView: View {
                         }
                         .frame(maxWidth: .infinity).padding(.vertical, 56)
                     } else {
-                        LazyVGrid(columns: [GridItem(.flexible(), spacing: 14),
-                                            GridItem(.flexible(), spacing: 14)], spacing: 14) {
+                        LazyVGrid(columns: [
+                            GridItem(.flexible(minimum: 0, maximum: .infinity), spacing: 12),
+                            GridItem(.flexible(minimum: 0, maximum: .infinity), spacing: 12)
+                        ], spacing: 14) {
                             ForEach(filtered) { item in
                                 NavigationLink { SLResourceDetailView(item: item, spec: currentSpec) } label: {
                                     resourceCard(item)
                                 }
                                 .buttonStyle(.plain)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                                 .task { await loadMoreIfNeeded(current: item) }
                             }
                         }
                         loadMoreFooter
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(16)
             }
         }
@@ -106,7 +113,7 @@ struct SLResourceListView: View {
         .searchable(text: $searchText, prompt: "搜索标题 / 标记")
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
-                Button { Task { await load(reset: true) } } label: {
+                Button { startLoad(reset: true) } label: {
                     Image(systemName: "arrow.clockwise")
                 }
                 .accessibilityLabel("刷新列表")
@@ -116,8 +123,15 @@ struct SLResourceListView: View {
                 .accessibilityLabel("资源设置")
             }
         }
-        .task(id: resources.revision) { await load(reset: true) }
-        .refreshable { await load(reset: true) }
+        .task(id: resources.revision) {
+            guard lastStartedRevision != resources.revision else { return }
+            lastStartedRevision = resources.revision
+            let clear = loadedSpecID != currentSpec.id
+            startLoad(reset: true, clear: clear)
+        }
+        .refreshable {
+            await startLoad(reset: true).value
+        }
     }
 
     // MARK: - 分类 Tab
@@ -166,14 +180,10 @@ struct SLResourceListView: View {
     }
 
     private func selectSpec(_ spec: SLResourceSpec) {
-        guard spec.id != resources.selectedSpecID else { return }
-        loadGeneration += 1
-        items = []
-        coverImages = [:]
-        page = 1
-        hasMore = false
-        errorMessage = nil
+        guard spec.enabled, spec.id != resources.selectedSpecID else { return }
         resources.select(spec: spec)
+        lastStartedRevision = resources.revision
+        startLoad(reset: true, clear: true)
     }
 
     // MARK: - 底部加载状态
@@ -187,7 +197,7 @@ struct SLResourceListView: View {
             }
             .frame(maxWidth: .infinity).padding(.vertical, 12)
         } else if hasMore {
-            Button { Task { await load(reset: false) } } label: {
+            Button { startLoad(reset: false) } label: {
                 Text("加载更多")
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(theme.accent)
@@ -209,7 +219,7 @@ struct SLResourceListView: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(SLTheme.danger)
                 Text(message).font(.system(size: 11)).foregroundStyle(.secondary)
-                Button { Task { await load(reset: true) } } label: {
+                Button { startLoad(reset: true) } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.clockwise")
                         Text("重试")
@@ -218,7 +228,9 @@ struct SLResourceListView: View {
                     .foregroundStyle(theme.accent)
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity)
     }
 
     // MARK: - 卡片
@@ -227,21 +239,24 @@ struct SLResourceListView: View {
     private func resourceCard(_ item: SLResourceItem) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             ZStack(alignment: .topLeading) {
-                if let image = cover(for: item) {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFill()
-                } else {
-                    LinearGradient(
-                        colors: [theme.accent.opacity(0.30), theme.accent.opacity(0.08)],
-                        startPoint: .topLeading, endPoint: .bottomTrailing
-                    )
-                    .overlay {
-                        Image(systemName: "apps.iphone")
-                            .font(.system(size: 28, weight: .light))
-                            .foregroundStyle(theme.accent.opacity(0.55))
+                Group {
+                    if let image = cover(for: item) {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        LinearGradient(
+                            colors: [theme.accent.opacity(0.30), theme.accent.opacity(0.08)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing
+                        )
+                        .overlay {
+                            Image(systemName: "apps.iphone")
+                                .font(.system(size: 28, weight: .light))
+                                .foregroundStyle(theme.accent.opacity(0.55))
+                        }
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 LinearGradient(colors: [.black.opacity(0.40), .clear],
                                startPoint: .top, endPoint: .bottom)
@@ -256,7 +271,8 @@ struct SLResourceListView: View {
                         .padding(8)
                 }
             }
-            .frame(height: 118)
+            .frame(maxWidth: .infinity, height: 118)
+            .clipped()
             .clipShape(UnevenRoundedRectangle(topLeadingRadius: 18,
                                               topTrailingRadius: 18,
                                               style: .continuous))
@@ -284,9 +300,11 @@ struct SLResourceListView: View {
                     }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(SLTheme.card, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 18, style: .continuous)
@@ -299,7 +317,12 @@ struct SLResourceListView: View {
             guard coverImages[key] == nil, SLResourceCoverCache.cached(key: key) == nil,
                   let url = SLResourceService.mediaURL(item.cover, spec: currentSpec) else { return }
             let img = await SLResourceCoverCache.load(key: key, from: url)
-            if let img { coverImages[key] = img }
+            guard let img else { return }
+            if coverImages.count > 40 {
+                let valid = Set(items.prefix(60).map(coverKey))
+                coverImages = coverImages.filter { valid.contains($0.key) }
+            }
+            coverImages[key] = img
         }
     }
 
@@ -312,7 +335,7 @@ struct SLResourceListView: View {
         .foregroundStyle(.secondary)
     }
 
-    // MARK: - 加载
+    // MARK: - 加载调度
 
     private static func isCancellation(_ error: Error) -> Bool {
         if error is CancellationError { return true }
@@ -320,29 +343,44 @@ struct SLResourceListView: View {
         return ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled
     }
 
-    private func load(reset: Bool) async {
-        let gen: Int
+    /// 所有加载入口统一入口：先取消上一次任务，再按 generation 启动单次请求。
+    @discardableResult
+    private func startLoad(reset: Bool, clear: Bool = false) -> Task<Void, Never> {
+        if !reset {
+            guard !loading, !loadingMore, hasMore else { return Task {} }
+        }
+        loadTask?.cancel()
+        loadGeneration += 1
+        let gen = loadGeneration
+        let spec = currentSpec
+        let specID = spec.id
+
         if reset {
-            loadGeneration += 1
-            gen = loadGeneration
             loading = true
+            loadingMore = false
             errorMessage = nil
+            if clear {
+                items = []
+                coverImages = [:]
+            }
+            page = 1
+            hasMore = false
         } else {
-            guard !loading, !loadingMore, hasMore else { return }
-            gen = loadGeneration
             loadingMore = true
         }
-        defer {
-            if gen == loadGeneration {
-                loading = false
-                loadingMore = false
-            }
-        }
 
+        let task = Task {
+            await performLoad(reset: reset, gen: gen, spec: spec, specID: specID)
+        }
+        loadTask = task
+        return task
+    }
+
+    private func performLoad(reset: Bool, gen: Int, spec: SLResourceSpec, specID: String) async {
         let target = reset ? 1 : page + 1
         do {
-            let result = try await SLResourceService.shared.loadList(page: target, spec: currentSpec)
-            guard gen == loadGeneration else { return }
+            let result = try await SLResourceService.shared.loadList(page: target, spec: spec)
+            guard gen == loadGeneration, specID == currentSpec.id else { return }
             errorMessage = nil
             if reset {
                 items = result.items
@@ -354,16 +392,21 @@ struct SLResourceListView: View {
             }
             page = target
             hasMore = result.hasMore
+            loadedSpecID = specID
         } catch {
-            guard gen == loadGeneration else { return }
+            guard gen == loadGeneration, specID == currentSpec.id else { return }
             guard !Self.isCancellation(error) else { return }
             errorMessage = error.localizedDescription
+        }
+        if gen == loadGeneration {
+            loading = false
+            loadingMore = false
         }
     }
 
     private func loadMoreIfNeeded(current item: SLResourceItem) async {
         guard !loading, !loadingMore, hasMore,
               filtered.last?.id == item.id else { return }
-        await load(reset: false)
+        startLoad(reset: false)
     }
 }

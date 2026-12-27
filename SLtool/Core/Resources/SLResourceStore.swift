@@ -18,8 +18,9 @@ final class SLResourceStore: ObservableObject {
     @Published var selectedSpecID: String {
         didSet { revision += 1; persist() }
     }
+    /// 仅控制 Tab 栏显示，不递增 revision：开关 Tab 栏不应触发列表重新请求。
     @Published var showTabs: Bool = true {
-        didSet { revision += 1; persist() }
+        didSet { persist() }
     }
     /// 配置版本号；列表页以它作为 .task(id:)，任何配置修改都只触发一次重新加载。
     @Published private(set) var revision = 0
@@ -94,20 +95,24 @@ final class SLResourceStore: ObservableObject {
     func update(spec: SLResourceSpec) {
         guard let i = specs.firstIndex(where: { $0.id == spec.id }) else { return }
         specs[i] = spec
-        if !spec.enabled && selectedSpecID == spec.id,
-           let fallback = specs.first(where: \.enabled) {
-            selectedSpecID = fallback.id
-        }
-        if !specs.contains(where: { $0.id == selectedSpecID && $0.enabled }) {
-            selectedSpecID = specs.first(where: \.enabled)?.id ?? ""
-        }
+        normalizeSelection()
     }
 
     func remove(spec: SLResourceSpec) {
         guard specs.count > 1 else { return }
         specs.removeAll { $0.id == spec.id }
-        if !specs.contains(where: { $0.id == selectedSpecID }) {
-            selectedSpecID = specs.first?.id ?? ""
+        normalizeSelection()
+    }
+
+    /// 保证 selectedSpecID 始终指向有效分类，优先选中启用项；全部禁用时退回首项，避免空 Spec 发请求。
+    private func normalizeSelection() {
+        guard !specs.contains(where: { $0.id == selectedSpecID && $0.enabled }) else { return }
+        if let enabled = specs.first(where: \.enabled) {
+            selectedSpecID = enabled.id
+        } else if let first = specs.first {
+            selectedSpecID = first.id
+        } else {
+            selectedSpecID = ""
         }
     }
 
