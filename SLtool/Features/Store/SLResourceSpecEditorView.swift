@@ -484,7 +484,12 @@ struct SLResourceJSONSheet: View {
         self.mode = mode
         var initial = ""
         switch mode {
-        case .viewExport, .replace(let spec):
+        case .viewExport:
+            if let spec = SLResourceStore.shared.currentSpec,
+               let data = try? SLResourceSpecImporter.export(spec) {
+                initial = String(data: data, encoding: .utf8) ?? ""
+            }
+        case .replace(let spec):
             if let data = try? SLResourceSpecImporter.export(spec) {
                 initial = String(data: data, encoding: .utf8) ?? ""
             }
