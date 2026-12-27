@@ -80,7 +80,8 @@ final class InstallPipeline: ObservableObject {
                  account: AccountState,
                  pairing: PairingFile,
                  settings: Settings,
-                 forceUseTeamID: Bool = false) async throws -> InstalledApp {
+                 forceUseTeamID: Bool = false,
+                 stripExtensionsOverride: Bool? = nil) async throws -> InstalledApp {
         try beginEntry()
         defer { endEntry() }
         let cacheName = "\(UUID().uuidString).ipa"
@@ -103,7 +104,8 @@ final class InstallPipeline: ObservableObject {
                                      pairing: pairing,
                                      settings: settings,
                                      previous: nil,
-                                     forceUseTeamID: forceUseTeamID)
+                                     forceUseTeamID: forceUseTeamID,
+                                     stripExtensionsOverride: stripExtensionsOverride)
         } catch {
             try? FileManager.default.removeItem(at: cacheURL)
             throw error
@@ -115,7 +117,8 @@ final class InstallPipeline: ObservableObject {
                  pairing: PairingFile,
                  settings: Settings,
                  forceRenewProfiles: Bool = false,
-                 reuseStaging: Bool = true) async throws -> InstalledApp {
+                 reuseStaging: Bool = true,
+                 stripExtensionsOverride: Bool? = nil) async throws -> InstalledApp {
         try beginEntry()
         defer { endEntry() }
         guard !app.ipaFile.isEmpty else {
@@ -139,7 +142,8 @@ final class InstallPipeline: ObservableObject {
                                  previous: app,
                                  reuseStaging: reuseStaging && !forceRenewProfiles,
                                  forceRenewProfiles: forceRenewProfiles,
-                                 manualProfile: app.manualProfile)
+                                 manualProfile: app.manualProfile,
+                                 stripExtensionsOverride: stripExtensionsOverride)
     }
 
     /// 自身续签的源包（下载/打包并校验后的结果）。
@@ -358,7 +362,8 @@ final class InstallPipeline: ObservableObject {
                          isSelfSign: Bool = false,
                          forceUseTeamID: Bool = false,
                          forceRenewProfiles: Bool = false,
-                         manualProfile: Data? = nil) async throws -> InstalledApp {
+                         manualProfile: Data? = nil,
+                         stripExtensionsOverride: Bool? = nil) async throws -> InstalledApp {
         // 是否给标识加团队后缀：自身签名和导入安装各有独立开关；冲突重试时强制开启
         let useTeamID: Bool
         if isSelfSign {
@@ -408,6 +413,7 @@ final class InstallPipeline: ObservableObject {
                 }
             }
             let appURL = try findApp(in: unpacked)
+            Self.logPlugIns(in: appURL, tag: "解包后")
 
             guard var bundle = AppBundle(fileURL: appURL) else {
                 throw SLToolError.message("无法解析 IPA 中的应用")
@@ -416,13 +422,25 @@ final class InstallPipeline: ObservableObject {
             // 移除扩展由安装前的弹窗决定（stripExtensionsOverride → settings）。
             // 自身续签(isSelfSign)永不剥：PlugIns/LiveProcess.appex 是多任务组件，
             // 续签从当前 bundle 打包，剥掉就再也补不回来。
-            // 导入自身 IPA 则尊重用户选择：弹窗里已提示「移除后不能用多窗口」，
-            // 选移除就剥（省 App ID），选保留就走 4.4 标识对齐后完整安装。
-            if settings.stripExtensions && !isSelfSign {
+            // 关键修复：导入自身 IPA 或刷新自身包时，除非用户**显式**点「移除扩展安装」
+            // (stripExtensionsOverride == true)，否则绝不按 settings.stripExtensions（默认 true）
+            // 静默剥扩展。之前重试、商店、解密等绕过弹窗的入口都会落回全局开关，
+            // 于是「点保留扩展」装完实际却没有 LiveProcess.appex。
+            let isSelfTarget = isSelfSign || Self.isSelfBundleID(bundle.bundleIdentifier)
+            let shouldStrip: Bool
+            if let stripExtensionsOverride {
+                shouldStrip = stripExtensionsOverride
+            } else {
+                shouldStrip = settings.stripExtensions && !isSelfTarget
+            }
+            let explicitText = stripExtensionsOverride == nil ? "无" : (stripExtensionsOverride! ? "true" : "false")
+            LogStore.shared.info("扩展策略：\(shouldStrip ? "移除" : "保留")（显式=\(explicitText)，全局开关=\(settings.stripExtensions)，自身包=\(isSelfTarget)）")
+            if shouldStrip {
                 let removed = Self.stripExtensions(at: appURL)
                 if removed > 0 {
                     LogStore.shared.info("已移除 \(removed) 个应用扩展以节省 App ID")
                 }
+                Self.logPlugIns(in: appURL, tag: "剥离后")
             }
 
             // 标识改写规则（SideStore 的做法）：
@@ -636,6 +654,7 @@ final class InstallPipeline: ObservableObject {
                                                  team: account.team,
                                                  keyStore: keyStore,
                                                  profiles: profiles)
+            Self.logPlugIns(in: appURL, tag: "签名后")
 
             // 6. 重新打包
             advance(.package, "重新打包…")
@@ -868,6 +887,20 @@ final class InstallPipeline: ObservableObject {
                 LogStore.shared.info("扩展标识对齐：\(suffix) → \(expected)")
             }
         }
+    }
+
+    /// 记录包内 PlugIns 现状，便于从安装日志直接判断扩展在哪一步丢失。
+    private static func logPlugIns(in appURL: URL, tag: String) {
+        let plugins = appURL.appendingPathComponent("PlugIns", isDirectory: true)
+        guard let items = try? FileManager.default.contentsOfDirectory(at: plugins,
+                                                                      includingPropertiesForKeys: nil,
+                                                                      options: [.skipsHiddenFiles]) else {
+            LogStore.shared.info("[\(tag)] PlugIns 目录不存在或不可读")
+            return
+        }
+        let names = items.map(\.lastPathComponent).sorted()
+        let hasLive = items.contains { $0.lastPathComponent == "LiveProcess.appex" }
+        LogStore.shared.info("[\(tag)] PlugIns=\(names.isEmpty ? "空" : names.joined(separator: ", ")) LiveProcess.appex=\(hasLive)")
     }
 
     /// 删掉 PlugIns 下的 appex（扩展本身不额外占 App ID，移除是为了精简包并关闭对应功能）

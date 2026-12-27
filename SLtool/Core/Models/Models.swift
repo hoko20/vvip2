@@ -144,6 +144,8 @@ struct InstallTask: Identifiable {
     var progress: Double = 0
     var error: String?
     var running: Bool = true
+    /// 安装前扩展选择弹窗的结果；重试时沿用，避免静默回落到全局开关。
+    var stripExtensionsOverride: Bool? = nil
 }
 
 /// Anisette 数据来源。

@@ -268,7 +268,7 @@ final class AppModel: ObservableObject {
         activeTask = nil
         switch task.kind {
         case .install(let url):
-            try? await install(ipa: url)
+            try? await install(ipa: url, stripExtensionsOverride: task.stripExtensionsOverride)
         case .refresh(let app):
             try? await refresh(app: app)
         case .resign(let app):
@@ -1188,20 +1188,17 @@ final class AppModel: ObservableObject {
         // 只有令牌过期或 1100 才会多一次往返，属必要等待。
         activeTask = InstallTask(kind: .install(url),
                                  title: url.deletingPathExtension().lastPathComponent,
-                                 subtitle: Self.accountPrepSubtitle)
-
-        var runSettings = settings
-        if let stripExtensionsOverride {
-            runSettings.stripExtensions = stripExtensionsOverride
-        }
+                                 subtitle: Self.accountPrepSubtitle,
+                                 stripExtensionsOverride: stripExtensionsOverride)
 
         do {
             let record = try await runWithRenewedSession { account in
                 try await self.pipeline.install(ipa: url,
                                                 account: account,
                                                 pairing: pairing,
-                                                settings: runSettings,
-                                                forceUseTeamID: forceUseTeamID)
+                                                settings: self.settings,
+                                                forceUseTeamID: forceUseTeamID,
+                                                stripExtensionsOverride: stripExtensionsOverride)
             }
             upsert(record)
             let notes = pipeline.warningText.map { " · 预检：\($0)" } ?? ""
