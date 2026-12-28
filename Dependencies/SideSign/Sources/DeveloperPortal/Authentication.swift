@@ -351,6 +351,7 @@ public extension DeveloperPortal {
             "pbe": false,
             "prkgen": true,
             "svct": customHeaders.grandSlam.service,
+            "capp": Constants.GrandSlam.capp,
             "loc": anisetteData.locale,
             "X-Apple-Locale": anisetteData.locale,
             "X-Apple-I-MD": anisetteData.oneTimePassword,
@@ -382,6 +383,9 @@ public extension DeveloperPortal {
         let headers: [String: String] = [
             "Content-Type": "text/x-xml-plist",
             "X-MMe-Client-Info": anisetteData.clientInfo,
+            "X-Apple-Client-App-Name": Constants.GrandSlam.clientAppName,
+            "X-Apple-I-Client-Bundle-Id": Constants.GrandSlam.clientBundleID,
+            "X-Apple-I-SRL-NO": anisetteData.serialNumber,
             "Accept": "*/*",
             "User-Agent": h.grandSlam.userAgent,
             "Connection": "close"
@@ -433,6 +437,9 @@ public extension DeveloperPortal {
                 throw DeveloperPortalError.appSpecificPasswordRequired(cause: errorDesc)
             case GrandSlamAuthErrorCodes.incorrectVerificationCode:
                 throw DeveloperPortalError.incorrectVerificationCode(cause: errorDesc)
+            case GrandSlamAuthErrorCodes.clientIdentificationRequired:
+                debugLog("[SideSign] -20970: Apple rejected client identification (capp / X-Apple-Client-App-Name)")
+                throw ServerError.underlyingError(code: errorCode, message: errorDesc ?? "Authentication failed")
             default:
                 throw ServerError.underlyingError(code: errorCode, message: errorDesc ?? "Authentication failed")
             }
@@ -968,6 +975,8 @@ public extension DeveloperPortal {
             "Content-Type": "application/x-plist",
             "User-Agent": h.developerServices.userAgent,
             "X-Apple-App-Info": h.grandSlam.authApp,
+            "X-Apple-Client-App-Name": Constants.GrandSlam.clientAppName,
+            "X-Apple-I-Client-Bundle-Id": Constants.GrandSlam.clientBundleID,
             "X-Xcode-Version": context.xcodeVersion,
             "X-Apple-Identity-Token": encodedIdentityToken,
             "X-Apple-I-MD": a.oneTimePassword,

@@ -287,6 +287,7 @@ final class AuthService {
 
     /// Apple 对当前认证会话 / 设备指纹的临时拒绝，换一份 Anisette 值得重试一次。
     /// -22411 不在这里：它是服务端限流（rateLimited），换指纹无效且会加剧限流。
+    /// -20970 也不在这里：它是客户端自报名称缺失，在密码校验前就被拒，换指纹无效且浪费配额。
     private static func isAuthRetryable(_ error: Error) -> Bool {
         guard let code = serverErrorCode(error) else { return false }
         return code == -22421 || code == -22410
@@ -396,6 +397,12 @@ final class AuthService {
             return SLToolError.message("""
             Apple 暂时拒绝了这次登录（\(code)）。账号密码没有错，不用改。
             程序已自动换设备信息重试过；若仍失败，等 1–2 分钟、换网络或到「Anisette 服务器」更换节点后重试。
+            """)
+        }
+        if let code = serverErrorCode(error), code == -20970 {
+            return SLToolError.message("""
+            Apple 要求客户端标识（-20970），账号密码没有错，不用改密码、也不用重置设备信息。
+            请更新到最新版 SLtool 后重试；若更新后仍出现，请导出日志反馈。
             """)
         }
         if raw.contains("1100") || raw.localizedCaseInsensitiveContains("session has expired") {

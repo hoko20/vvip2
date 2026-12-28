@@ -16,6 +16,11 @@ public enum Constants {
         public static let headerVersion  = "1.0.1"
         public static let authApp        = "com.apple.gs.xcode.auth"
         public static let userAgent      = "AuthKit/1 (Macintosh; OS X 26.6) (com.apple.dt.Xcode/26.0)"
+        /// Apple 自 2026-12-25 起在 GrandSlam `o=init` 校验客户端自报名称（-20970），
+        /// 与 iloader / AltSign / SideInstaller 对齐 Xcode 身份。
+        public static let capp           = "Xcode"
+        public static let clientAppName  = "Xcode"
+        public static let clientBundleID = "com.apple.dt.Xcode"
     }
 
     // https://idmsa.apple.com/appleauth/auth/devices
@@ -170,6 +175,8 @@ public enum GrandSlamAuthErrorCodes {
     public static let tooManyCodesRequested               = -20102
     public static let tooManyAttempts                     = -21668
     public static let rateLimited                         = -22411
+    /// 缺少客户端自报名称（capp / X-Apple-Client-App-Name），在密码校验前即拒绝
+    public static let clientIdentificationRequired        = -20970
 }
 
 public enum DeveloperPortalResultCodes {
