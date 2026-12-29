@@ -187,7 +187,8 @@ enum SLCellularRefreshCoordinator {
     }
 
     private static func hasWANInterface() -> Bool {
-        guard let path = wanMonitor.currentPath, path.status == .satisfied else { return false }
+        let path = wanMonitor.currentPath
+        guard path.status == .satisfied else { return false }
         // utun 自身可能让 path.satisfied，必须确认真实 WAN 接口在线
         return path.usesInterfaceType(.cellular) || path.usesInterfaceType(.wifi)
     }
