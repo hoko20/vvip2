@@ -17,11 +17,31 @@ enum SLCellularRefreshCoordinator {
     /// 快捷指令在回调之后才「打开蜂窝数据」恢复外网，最多等 5 秒再交给续签流程。
     /// 与 12s 回调 + 2.4s 隧道轮询合计 ≈ 19.4s，低于 AppIntents 27s 哨兵。
     private static let wanWaitTimeoutNanos: UInt64 = 5_000_000_000
+    private static let wanPollIntervalNanos: UInt64 = 200_000_000
 
     private static let lock = NSLock()
     private static var generation: UInt64 = 0
     private static var waitingGeneration: UInt64?
     private static var pendingContinuation: CheckedContinuation<Bool, Never>?
+    private static var pendingDeadline: Date?
+
+    /// 应用回到前台时裁决在途等待是否已超时（后台期间 Task.sleep 可能被系统冻结）。
+    private static let watchdogSetup: Void = {
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            expirePendingIfNeeded()
+        }
+    }()
+
+    /// 常驻 WAN 监测器：只读 `currentPath`，不在回调里 cancel，避免挂死。
+    private static let wanMonitor: NWPathMonitor = {
+        let monitor = NWPathMonitor()
+        monitor.start(queue: DispatchQueue.global(qos: .utility))
+        return monitor
+    }()
 
     /// 处理 `sltool://cellular-refresh-ready`（含 `?g=<generation>`），
     /// 返回是否消费了本次回调。普通 URL 直接返回 false。
@@ -46,6 +66,7 @@ enum SLCellularRefreshCoordinator {
         }
         waitingGeneration = nil
         pendingContinuation = nil
+        pendingDeadline = nil
         lock.unlock()
         continuation.resume(returning: true)
         return true
@@ -84,7 +105,9 @@ enum SLCellularRefreshCoordinator {
         generation &+= 1
         let gen = generation
         waitingGeneration = gen
+        pendingDeadline = Date().addingTimeInterval(shortcutTimeoutSeconds)
         lock.unlock()
+        _ = watchdogSetup
 
         guard let url = SLCellularRefreshSettings.runShortcutURL(generation: gen) else {
             clearPending(gen: gen)
@@ -147,49 +170,54 @@ enum SLCellularRefreshCoordinator {
     /// 所以回调到达瞬间可能仍无外网；SLtool 紧接着要向 Apple 门户核对证书状态，
     /// 太早发请求会撞上「似乎已断开与互联网的连接」。这里短暂等待有效 WAN 路由恢复。
     ///
-    /// 用一次 NWPathMonitor 订阅而非反复建损坏检查器；超时也直接放行，
-    /// 让后续证书校验层自己的瞬时离线重试兜底，不会卡住任务卡。
+    /// 有界轮询常驻 `wanMonitor.currentPath`，不创建局部 monitor、不在 pathUpdateHandler
+    /// 里 cancel 或 resume continuation——那会在回调竞态下把等待永久挂死。
+    /// 超时也直接放行，让后续证书校验层的瞬时离线重试兜底，不会卡住任务卡。
     private static func waitForInternetBeforeResuming() async {
-        let hasWAN = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-            let monitor = NWPathMonitor()
-            let finishLock = NSLock()
-            var resumed = false
-            // 强捕获 monitor：它是局部对象，若无强引用会在闭包返回后立刻释放，
-            // pathUpdateHandler 永远不会回调；cancel 后底层队列/句柄已释放。
-            // 锁内只决定胜负，避免 pathUpdateHandler 与超时 Task 重复 resume。
-            let finish: (Bool) -> Void = { ok in
-                finishLock.lock()
-                guard !resumed else { finishLock.unlock(); return }
-                resumed = true
-                finishLock.unlock()
-                monitor.cancel()
-                continuation.resume(returning: ok)
+        let deadline = Date().addingTimeInterval(Double(wanWaitTimeoutNanos) / 1_000_000_000)
+        while !Task.isCancelled {
+            if hasWANInterface() {
+                LogStore.shared.info("纯流量联动：外网恢复等待=已就绪")
+                return
             }
-            monitor.pathUpdateHandler = { path in
-                guard path.status == .satisfied else { return }
-                // utun 自身可能让 path.satisfied，必须确认真实 WAN 接口在线
-                if path.usesInterfaceType(.cellular) || path.usesInterfaceType(.wifi) {
-                    finish(true)
-                }
-            }
-            monitor.start(queue: DispatchQueue.global(qos: .utility))
-            Task {
-                try? await Task.sleep(nanoseconds: wanWaitTimeoutNanos)
-                finish(false)
-            }
+            if Date() >= deadline { break }
+            try? await Task.sleep(nanoseconds: wanPollIntervalNanos)
         }
-        LogStore.shared.info("纯流量联动：外网恢复等待=\(hasWAN ? "已就绪" : "超时（交给证书层重试兜底）")")
+        LogStore.shared.info("纯流量联动：外网恢复等待=超时（交给证书层重试兜底）")
     }
 
+    private static func hasWANInterface() -> Bool {
+        guard let path = wanMonitor.currentPath, path.status == .satisfied else { return false }
+        // utun 自身可能让 path.satisfied，必须确认真实 WAN 接口在线
+        return path.usesInterfaceType(.cellular) || path.usesInterfaceType(.wifi)
+    }
+
+    /// 回到前台时检查在途联动是否已超过回调上限，避免后台 Task.sleep 被冻结后永不放行。
+    private static func expirePendingIfNeeded() {
+        lock.lock()
+        guard let deadline = pendingDeadline, Date() >= deadline,
+              let gen = waitingGeneration else {
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        LogStore.shared.warn("纯流量联动：回到前台后判定回调已超时，释放等待")
+        clearPending(gen: gen)
+    }
+
+    /// 超时清场必须同时 resume 等待中的 continuation，否则连接流程会永久停在「测试中…」。
     private static func clearPending(gen: UInt64) {
         lock.lock()
         guard waitingGeneration == gen else {
             lock.unlock()
             return
         }
+        let continuation = pendingContinuation
         waitingGeneration = nil
         pendingContinuation = nil
+        pendingDeadline = nil
         lock.unlock()
+        continuation?.resume(returning: false)
     }
 
     private static func probeReachable(peer: String, port: UInt16) -> Bool {
