@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct AdvancedView: View {
     @EnvironmentObject private var model: AppModel
@@ -7,10 +8,17 @@ struct AdvancedView: View {
     @State private var testResult: String?
     @State private var testOK = false
 
+    @AppStorage("sl.cellularRefresh.enabled") private var cellularEnabled = false
+    @AppStorage("sl.cellularRefresh.shortcutName") private var cellularShortcutName = SLCellularRefreshSettings.defaultShortcutName
+    @State private var copiedTag: String?
+    @State private var shortcutTestNote: String?
+    @State private var networkNote = ""
+
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 tunnelCard
+                cellularCard
                 diagnoseCard
             }
             .padding(18)
@@ -18,6 +26,7 @@ struct AdvancedView: View {
         .slPageBackground()
         .navigationTitle("连接")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { refreshNetworkNote() }
     }
 
     // MARK: - 隧道
@@ -71,6 +80,131 @@ struct AdvancedView: View {
             .font(.system(size: 10))
             .foregroundStyle(.secondary)
             .fixedSize(horizontal: false, vertical: true)
+    }
+
+    // MARK: - 纯流量续签联动
+
+    private var cellularCard: some View {
+        SLCard {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("纯流量续签（快捷指令联动）")
+                    .font(.system(size: 14, weight: .semibold))
+                Text("iOS 禁止 App 直接开关蜂窝数据或飞行模式。开启后在无 Wi-Fi 纯蜂窝且回环隧道未通时，自动拉起系统快捷指令切换网络状态，回调后继续续签；仍依赖本机回环隧道与有效配对文件，不是免回环。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                HStack {
+                    Text("当前网络")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(networkNote.isEmpty ? "检测中…" : networkNote)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(SLLoopbackTunnel.isCellularOnly() ? SLTheme.warning : Color.secondary)
+                }
+                Button("刷新网络状态") { refreshNetworkNote() }
+                    .font(.system(size: 11))
+                    .foregroundStyle(SLTheme.accent)
+                    .buttonStyle(.plain)
+
+                Toggle("检测到纯流量时自动联动快捷指令", isOn: $cellularEnabled)
+                    .font(.system(size: 12, weight: .medium))
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("快捷指令名称")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    TextField(SLCellularRefreshSettings.defaultShortcutName, text: $cellularShortcutName)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(size: 12, design: .monospaced))
+                        .padding(11)
+                        .background(SLTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
+                copyButton(tag: "sl_cb",
+                           label: "复制 SLtool 回调链接",
+                           value: SLCellularRefreshSettings.callbackURLString)
+                copyButton(tag: "vpn_cb",
+                           label: "复制 LocalDevVPN 回调链接",
+                           value: SLCellularRefreshSettings.localDevEnableCallbackURLString)
+
+                Button {
+                    testShortcut()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "play.circle")
+                        Text("测试运行该快捷指令")
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(SLTheme.accent)
+                }
+                .buttonStyle(.plain)
+
+                if let shortcutTestNote {
+                    Text(shortcutTestNote)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("一次性配置（系统「快捷指令」新建同名指令）")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    stepLine("1. 「设定飞行模式」→ 打开")
+                    stepLine("2. 「等待」→ 1 秒")
+                    stepLine("3. 「打开 URL」→ 粘贴上方「LocalDevVPN 回调链接」")
+                    stepLine("4. 「等待」→ 2 秒，再「打开 URL」→ 粘贴「SLtool 回调链接」，立即唤醒续签")
+                    stepLine("备选：用「设定蜂窝数据」开/关替代飞行模式；续签完成后下拉控制中心关闭飞行模式即可恢复流量。")
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(SLTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+    }
+
+    private func stepLine(_ text: String) -> some View {
+        Text("· \(text)")
+            .font(.system(size: 10))
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func copyButton(tag: String, label: String, value: String) -> some View {
+        Button {
+            UIPasteboard.general.string = value
+            copiedTag = tag
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: copiedTag == tag ? "checkmark" : "doc.on.doc")
+                Text(copiedTag == tag ? "已复制：\(label)" : label)
+            }
+            .font(.system(size: 11))
+            .foregroundStyle(SLTheme.accent)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func refreshNetworkNote() {
+        let cellular = SLLoopbackTunnel.isCellularOnly()
+        let utun = SLLoopbackTunnel.hasUTunInterface()
+        networkNote = "\(cellular ? "纯蜂窝流量（无 Wi-Fi）" : "非纯蜂窝") · \(utun ? "utun 已建立" : "utun 未建立")"
+    }
+
+    private func testShortcut() {
+        guard let url = SLCellularRefreshSettings.runShortcutURL() else {
+            shortcutTestNote = "快捷指令名称不能为空"
+            return
+        }
+        guard UIApplication.shared.canOpenURL(url) else {
+            shortcutTestNote = "无法打开系统「快捷指令」，请确认未卸载且已按上方步骤建好同名指令"
+            return
+        }
+        UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        shortcutTestNote = "已拉起快捷指令「\(SLCellularRefreshSettings.shortcutName)」"
     }
 
     // MARK: - 诊断

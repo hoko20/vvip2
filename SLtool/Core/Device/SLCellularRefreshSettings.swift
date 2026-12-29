@@ -1,0 +1,57 @@
+import Foundation
+
+/// 无 Wi-Fi 纯流量续签联动配置。
+///
+/// iOS 沙盒禁止第三方 App 直接开关蜂窝数据或飞行模式，因此由用户预先在系统「快捷指令」
+/// 中建好切换网络状态的指令，SLtool 通过 `shortcuts://run-shortcut` 拉起它，
+/// 并在 `sltool://cellular-refresh-ready` 回调后继续走原来的本机回环隧道预检与设备连接。
+/// 所有读写都直接落在 UserDefaults 上，供 UI（@AppStorage）与后台设备连接线程安全共享。
+enum SLCellularRefreshSettings {
+    static let enabledKey = "sl.cellularRefresh.enabled"
+    static let shortcutNameKey = "sl.cellularRefresh.shortcutName"
+
+    static let defaultShortcutName = "SL流量续签"
+    static let callbackScheme = "sltool"
+    static let callbackHost = "cellular-refresh-ready"
+    static let callbackURLString = "sltool://cellular-refresh-ready"
+    static let localDevEnableCallbackURLString = "localdevvpn://enable?scheme=sltool"
+
+    static var enabled: Bool {
+        get { UserDefaults.standard.bool(forKey: enabledKey) }
+        set { UserDefaults.standard.set(newValue, forKey: enabledKey) }
+    }
+
+    static var shortcutName: String {
+        get {
+            let raw = (UserDefaults.standard.string(forKey: shortcutNameKey) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return raw.isEmpty ? defaultShortcutName : raw
+        }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            UserDefaults.standard.set(trimmed.isEmpty ? defaultShortcutName : trimmed, forKey: shortcutNameKey)
+        }
+    }
+
+    /// 严格编码查询值：中文指令名与 URL 中的 `?` `&` 不能被代理或快捷指令截断。
+    static func encodeQueryValue(_ value: String) -> String {
+        var allowed = CharacterSet.urlQueryAllowed
+        allowed.remove(charactersIn: "?&=/+:#@%")
+        return value.addingPercentEncoding(withAllowedCharacters: allowed) ?? ""
+    }
+
+    /// 构造 `shortcuts://run-shortcut`，把回调 URL（含代次）作为 text 输入传给快捷指令。
+    static func runShortcutURL(generation: UInt64? = nil) -> URL? {
+        let name = shortcutName
+        guard !name.isEmpty else { return nil }
+        let callback: String
+        if let generation {
+            callback = "\(callbackURLString)?g=\(generation)"
+        } else {
+            callback = callbackURLString
+        }
+        let encName = encodeQueryValue(name)
+        let encInput = encodeQueryValue(callback)
+        return URL(string: "shortcuts://run-shortcut?name=\(encName)&input=text&text=\(encInput)")
+    }
+}

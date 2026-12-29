@@ -124,6 +124,12 @@ struct RootView: View {
                 model.pendingImportURL = url
                 return
             }
+            // sltool://cellular-refresh-ready?g=...：纯流量续签联动快捷指令回调
+            if url.scheme == SLCellularRefreshSettings.callbackScheme,
+               url.host == SLCellularRefreshSettings.callbackHost {
+                SLCellularRefreshCoordinator.handleCallback(url)
+                return
+            }
             // sltool://launch?bundle=<bundleID>：桌面图标 / 快捷指令用来一键启动容器应用
             guard url.scheme == "sltool", url.host == "launch" else { return }
             let bundle = URLComponents(url: url, resolvingAgainstBaseURL: false)?

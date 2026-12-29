@@ -22,6 +22,35 @@ enum SLLoopbackTunnel {
         return false
     }
 
+    /// 当前是否为纯蜂窝流量（无 Wi-Fi、蜂窝数据在线）。
+    /// 用 getifaddrs 做一次性快照，不常驻 NWPathMonitor：
+    /// en0/en1 存在有效 IPv4 视为 Wi-Fi 在线，pdp_ip* 存在有效 IPv4 视为蜂窝在线。
+    static func isCellularOnly() -> Bool {
+        var addrs: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&addrs) == 0 else { return false }
+        defer { freeifaddrs(addrs) }
+        var wifiActive = false
+        var cellularActive = false
+        var cursor = addrs
+        while let current = cursor {
+            if let addr = current.pointee.ifa_addr,
+               Int32(addr.pointee.sa_family) == AF_INET,
+               current.pointee.ifa_flags & UInt32(IFF_UP) != 0 {
+                let sin = UnsafeRawPointer(addr).assumingMemoryBound(to: sockaddr_in.self).pointee
+                if sin.sin_addr.s_addr != 0 {
+                    let name = String(cString: current.pointee.ifa_name)
+                    if name == "en0" || name == "en1" {
+                        wifiActive = true
+                    } else if name.hasPrefix("pdp_ip") {
+                        cellularActive = true
+                    }
+                }
+            }
+            cursor = current.pointee.ifa_next
+        }
+        return cellularActive && !wifiActive
+    }
+
     /// 探测回环隧道对端端口是否打开。
     /// 超时给到 800ms，避免首次回环建连较慢造成假阴性。
     static func isReachable(host: String, port: UInt16, timeoutMs: Int = 800) -> Bool {

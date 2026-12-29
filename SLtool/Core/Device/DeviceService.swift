@@ -181,7 +181,7 @@ final class DeviceService: ObservableObject {
                 }
             }
 
-            try preflightTunnel(peer: peer, servicePort: rpPort)
+            try await preflightTunnel(peer: peer, servicePort: rpPort)
 
             // 配对未变化时直接复用 .ready，避免每次刷新都重走 DDI 挂载。
             if state == .ready, let udid {
@@ -207,24 +207,46 @@ final class DeviceService: ObservableObject {
     }
 
     /// 连接前快速判定本机回环隧道是否可用（不启动设备握手）。
-    private func preflightTunnel(peer: String, servicePort: UInt16) throws {
-        guard SLLoopbackTunnel.hasUTunInterface() else {
-            throw SLToolError.deviceUnavailable(
-                "没有检测到本机回环隧道（utun）。请打开 Clash Mi / Clash Meta 并启用 Loopback，或打开 LocalDevVPN 后重试"
+    /// 纯蜂窝流量且用户开启「纯流量续签联动」时，先拉起系统快捷指令恢复隧道。
+    private func preflightTunnel(peer: String, servicePort: UInt16) async throws {
+        var reachable = probeTunnelOnce(peer: peer, servicePort: servicePort)
+        if !reachable {
+            let recovered = await SLCellularRefreshCoordinator.ensureTunnelReady(
+                peer: peer,
+                servicePort: servicePort,
+                skipInitialProbe: true
             )
-        }
-        // 给两轮 800ms 探测，避免回环首次建连慢导致的假阴性。
-        var reachable = false
-        for _ in 0..<2 {
-            reachable = SLLoopbackTunnel.isReachable(host: peer, port: servicePort, timeoutMs: 800)
-            if reachable { break }
+            if recovered {
+                LogStore.shared.info("纯流量联动：本机回环隧道预检通过：\(peer):\(servicePort)")
+                reachable = true
+            }
         }
         guard reachable else {
+            if !SLLoopbackTunnel.hasUTunInterface() {
+                throw SLToolError.deviceUnavailable(
+                    "没有检测到本机回环隧道（utun）。请打开 Clash Mi / Clash Meta 并启用 Loopback，或打开 LocalDevVPN 后重试"
+                )
+            }
+            let cellularLinked = SLCellularRefreshSettings.enabled && SLLoopbackTunnel.isCellularOnly()
+            let hint = cellularLinked
+                ? "已开启纯流量联动，若刚运行过快捷指令请稍候重试；也可到「设置 → 连接」核对快捷指令与隧道配置"
+                : "请连接 Wi-Fi 后重试，并确认本机回环 VPN（Clash Mi / Clash Meta 的 Loopback，或 LocalDevVPN）已连接、「覆盖隧道对端 IP」与隧道回环地址一致；纯数据网不支持"
             throw SLToolError.deviceUnavailable(
-                "回环隧道对端 \(peer)（\(servicePort)）不可达。请连接 Wi-Fi 后重试，并确认本机回环 VPN（Clash Mi / Clash Meta 的 Loopback，或 LocalDevVPN）已连接、「覆盖隧道对端 IP」与隧道回环地址一致；纯数据网不支持"
+                "回环隧道对端 \(peer)（\(servicePort)）不可达。\(hint)"
             )
         }
         LogStore.shared.info("本机回环隧道预检通过：\(peer):\(servicePort)")
+    }
+
+    /// 两轮 800ms 探测，避免回环首次建连慢导致的假阴性。
+    private func probeTunnelOnce(peer: String, servicePort: UInt16) -> Bool {
+        guard SLLoopbackTunnel.hasUTunInterface() else { return false }
+        for _ in 0..<2 {
+            if SLLoopbackTunnel.isReachable(host: peer, port: servicePort, timeoutMs: 800) {
+                return true
+            }
+        }
+        return false
     }
 
     /// 启动 minimuxer 核心、等待就绪并挂载 DDI。
