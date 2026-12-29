@@ -56,6 +56,41 @@ final class CertificateService {
     private let portal = DeveloperPortal()
     private let storeKey = "certificate"
 
+    /// 纯流量联动的快捷指令在回调 SLtool 之后才「打开蜂窝数据」恢复外网，
+    /// 证书核对可能撞上瞬时无网（"似乎已断开与互联网的连接"）。
+    /// 只对这类瞬时网络错误做有界等待重试；绝不把网络失败当成"证书被吊销"，
+    /// 也不重试限流 / 登录态过期等错误（避免加剧 -22411）。
+    private func fetchPortalCertificates(team: Team, session: Session) async throws -> [X509Certificate] {
+        let maxAttempts = 4
+        for attempt in 1...maxAttempts {
+            do {
+                return try await portal.fetchCertificates(for: team, session: session)
+            } catch {
+                guard Self.isTransientOfflineError(error), attempt < maxAttempts else { throw error }
+                LogStore.shared.warn("门户证书查询遇到瞬时无网（第 \(attempt)/\(maxAttempts) 次），等待外网恢复后重试")
+                try? await Task.sleep(nanoseconds: 750_000_000)
+            }
+        }
+        throw SLToolError.message("无法连接 Apple 证书门户")
+    }
+
+    private static func isTransientOfflineError(_ error: Error) -> Bool {
+        if let urlError = error as? URLError {
+            switch urlError.code {
+            case .notConnectedToInternet, .networkConnectionLost,
+                 .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .timedOut:
+                return true
+            default:
+                break
+            }
+        }
+        let text = error.localizedDescription.lowercased()
+        return text.contains("似乎已断开与互联网的连接")
+            || text.contains("internet connection appears to be offline")
+            || text.contains("is not connected to the internet")
+            || text.contains("could not connect to the server")
+    }
+
     func cached(for teamID: String) -> CertificateRecord? {
         guard let record = stored() else { return nil }
         guard record.teamID == teamID, !record.isExpired else { return nil }
@@ -121,7 +156,7 @@ final class CertificateService {
             // 而重建分支会吊销团队里的证书。网络抖一下 = 证书全废，且不可逆。
             let portalCertificates: [X509Certificate]
             do {
-                portalCertificates = try await portal.fetchCertificates(for: team, session: session)
+                portalCertificates = try await fetchPortalCertificates(team: team, session: session)
             } catch {
                 if AuthService.isSessionExpired(error) {
                     throw SLToolError.message("Apple 登录态已过期，无法核对门户里的证书：\(error.localizedDescription)。程序会自动续期并重试；已保留本地证书，未做任何吊销。")
@@ -149,7 +184,7 @@ final class CertificateService {
         // 同上：拿不到列表就中止，不能在"未知"状态下继续吊销
         let existing: [X509Certificate]
         do {
-            existing = try await portal.fetchCertificates(for: team, session: session)
+            existing = try await fetchPortalCertificates(team: team, session: session)
         } catch {
             throw SLToolError.message("读取云端证书列表失败：\(error.localizedDescription)。已中止，未吊销任何证书。")
         }
@@ -175,7 +210,7 @@ final class CertificateService {
             // 门户里那张 SLtool 证书的 machineName 可能为空，前面的自动吊销没命中，
             // 于是这里直接报 "Maximum number of certificates reached"。
             // 再查一次列表，优先撤销 SLtool 创建的那张，然后重试一次。
-            let list = try await portal.fetchCertificates(for: team, session: session)
+            let list = try await fetchPortalCertificates(team: team, session: session)
             let ours = list.first {
                 ($0.machineName ?? "").localizedCaseInsensitiveContains("SLtool")
                     || $0.name.localizedCaseInsensitiveContains("SLtool")
