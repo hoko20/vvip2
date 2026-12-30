@@ -51,6 +51,29 @@ enum SLLoopbackTunnel {
         return cellularActive && !wifiActive
     }
 
+    /// 当前是否「没有 Wi-Fi」（纯蜂窝，或纯蜂窝联动已关闭蜂窝数据后的无外网状态）。
+    /// 关闭蜂窝数据后 pdp_ip* 会失去 IPv4，此时 isCellularOnly() 返回 false，
+    /// 但恢复外网快捷指令仍需在此状态下被拉起，因此恢复路径必须用本判据。
+    static func isNoWiFi() -> Bool {
+        var addrs: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&addrs) == 0 else { return false }
+        defer { freeifaddrs(addrs) }
+        var cursor = addrs
+        while let current = cursor {
+            if let addr = current.pointee.ifa_addr,
+               Int32(addr.pointee.sa_family) == AF_INET,
+               current.pointee.ifa_flags & UInt32(IFF_UP) != 0 {
+                let sin = UnsafeRawPointer(addr).assumingMemoryBound(to: sockaddr_in.self).pointee
+                if sin.sin_addr.s_addr != 0 {
+                    let name = String(cString: current.pointee.ifa_name)
+                    if name == "en0" || name == "en1" { return false }
+                }
+            }
+            cursor = current.pointee.ifa_next
+        }
+        return true
+    }
+
     /// 探测回环隧道对端端口是否打开。
     /// 超时给到 800ms，避免首次回环建连较慢造成假阴性。
     static func isReachable(host: String, port: UInt16, timeoutMs: Int = 800) -> Bool {

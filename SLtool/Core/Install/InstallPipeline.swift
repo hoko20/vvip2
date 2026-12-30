@@ -481,9 +481,10 @@ final class InstallPipeline: ObservableObject {
                 // 配对文件未带 UDID 且从未连过设备：先连一次隧道拿真实 UDID（仅首次发生）
                 advance(.prepare, "连接设备以获取 UDID…")
                 udid = try await DeviceService.shared.connect(pairing: pairing, settings: settings)
-            } else {
-                await SLCellularRefreshCoordinator.ensureInternetBeforePortal()
             }
+            // 无论 UDID 来自配对文件还是刚连过设备，进入证书/App ID 门户请求前都要确保外网可用；
+            // 刚连过设备时联动可能已把蜂窝数据关掉，这里会先拉起恢复数据网指令。
+            await SLCellularRefreshCoordinator.ensureInternetBeforePortal()
 
             // 3. 证书（重签时强制换新，普通刷新本地有就不联网）
             // 续签/重签只换描述文件，不再强制换证书。

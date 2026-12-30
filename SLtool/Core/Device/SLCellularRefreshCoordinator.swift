@@ -157,11 +157,14 @@ enum SLCellularRefreshCoordinator {
     /// 隧道阶段结束后恢复蜂窝数据（外网），供下一轮 Apple 门户请求使用。
     /// 仅拉起用户配置的「恢复数据网」快捷指令，不等待回调；3 秒节流防止重复拉起。
     /// Wi-Fi 或未开启联动时立即返回，零副作用。
+    ///
+    /// 关键：联动已「关闭蜂窝数据」时 pdp_ip* 无 IPv4，isCellularOnly() 为 false，
+    /// 所以这里必须用 isNoWiFi()，否则停在关网状态后永远无法恢复外网。
     private static let restoreLock = NSLock()
     private static var lastRestoreAt: Date = .distantPast
 
     static func restoreInternet() {
-        guard SLCellularRefreshSettings.enabled, SLLoopbackTunnel.isCellularOnly() else { return }
+        guard SLCellularRefreshSettings.enabled, SLLoopbackTunnel.isNoWiFi() else { return }
         let now = Date()
         restoreLock.lock()
         guard now.timeIntervalSince(lastRestoreAt) > 3 else {
@@ -182,7 +185,7 @@ enum SLCellularRefreshCoordinator {
     /// 有界轮询常驻 `wanMonitor.currentPath`，不在 pathUpdateHandler 里 cancel/resume，
     /// 超时直接放行交给证书层重试兜底，不会挂死。
     static func ensureInternetBeforePortal() async {
-        guard SLCellularRefreshSettings.enabled, SLLoopbackTunnel.isCellularOnly() else { return }
+        guard SLCellularRefreshSettings.enabled, SLLoopbackTunnel.isNoWiFi() else { return }
         if hasInternet() { return }
         LogStore.shared.info("纯流量联动：外网阶段前无 WAN，先拉起恢复数据网快捷指令")
         restoreInternet()
