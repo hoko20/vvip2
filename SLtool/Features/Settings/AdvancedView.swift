@@ -10,6 +10,7 @@ struct AdvancedView: View {
 
     @AppStorage("sl.cellularRefresh.enabled") private var cellularEnabled = false
     @AppStorage("sl.cellularRefresh.shortcutName") private var cellularShortcutName = SLCellularRefreshSettings.defaultShortcutName
+    @AppStorage("sl.cellularRefresh.restoreShortcutName") private var restoreShortcutName = SLCellularRefreshSettings.defaultRestoreShortcutName
     @State private var copiedTag: String?
     @State private var shortcutTestNote: String?
     @State private var networkNote = ""
@@ -89,7 +90,7 @@ struct AdvancedView: View {
             VStack(alignment: .leading, spacing: 12) {
                 Text("纯流量续签（快捷指令联动）")
                     .font(.system(size: 14, weight: .semibold))
-                Text("无 Wi-Fi 纯蜂窝下，本机回环路由会被蜂窝接口抢占。开启后在此场景自动拉起系统快捷指令：先连 LocalDevVPN、短暂关闭蜂窝数据让回环通，回调后再恢复蜂窝数据供 Apple 证书校验；SLtool 会等待外网恢复再继续续签。仍依赖本机回环隧道与有效配对文件，不是免回环。")
+                Text("无 Wi-Fi 纯蜂窝下，本机回环路由会被蜂窝接口抢占，无法同时拥有外网与回环。开启后采用分阶段续签：先在蜂窝数据开启时完成证书与描述文件等联网请求，再自动拉起快捷指令关闭蜂窝数据、连上 LocalDevVPN 进入纯本机回环的隧道阶段完成安装/注入，结束后单独拉起「恢复数据网」指令恢复外网。仍依赖本机回环隧道与有效配对文件，不是免回环。")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -123,6 +124,18 @@ struct AdvancedView: View {
                         .background(SLTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
 
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("恢复数据网快捷指令名称")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    TextField(SLCellularRefreshSettings.defaultRestoreShortcutName, text: $restoreShortcutName)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .font(.system(size: 12, design: .monospaced))
+                        .padding(11)
+                        .background(SLTheme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+
                 copyButton(tag: "sl_cb",
                            label: "复制 SLtool 回调链接",
                            value: SLCellularRefreshSettings.callbackURLString)
@@ -136,6 +149,18 @@ struct AdvancedView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "play.circle")
                         Text("测试运行该快捷指令")
+                    }
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(SLTheme.accent)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    testRestoreShortcut()
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "wifi")
+                        Text("测试恢复数据网指令")
                     }
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(SLTheme.accent)
@@ -157,10 +182,12 @@ struct AdvancedView: View {
                     stepLine("2. 「等待」→ 1 秒")
                     stepLine("3. 「设定蜂窝数据」→ 关闭（清掉蜂窝接口对 10.7.0.1 回环的抢占）")
                     stepLine("4. 「等待」→ 2 秒")
-                    stepLine("5. 「打开 URL」→ 粘贴上方「SLtool 回调链接」")
-                    stepLine("6. 「设定蜂窝数据」→ 打开（恢复外网供 Apple 证书校验）")
-                    stepLine("7. 末尾加「停止并输出」→ 选「打开 URL」，「如果无处可输出」选「不执行任何操作」，避免弹权限框")
-                    stepLine("顺序不可颠倒：先关数据网再启动 LocalDevVPN 会连不上隧道；回调后必须再把数据网打开。")
+                    stepLine("5. 「打开 URL」→ 粘贴上方「SLtool 回调链接」（此时保持蜂窝数据关闭，不要恢复）")
+                    stepLine("6. 末尾加「停止并输出」→ 选「打开 URL」，「如果无处可输出」选「不执行任何操作」，避免弹权限框")
+                    stepLine("顺序不可颠倒：先关数据网再启动 LocalDevVPN 会连不上隧道；回调后也不要打开数据网，SLtool 会在隧道阶段结束后单独恢复。")
+                    stepLine("另建一条恢复数据网指令「\(SLCellularRefreshSettings.defaultRestoreShortcutName)」（或上方自定义名称）：")
+                    stepLine("1. 「设定蜂窝数据」→ 打开")
+                    stepLine("2. 末尾加「停止并输出」→ 选「打开 URL」，「如果无处可输出」选「不执行任何操作」")
                 }
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -208,6 +235,19 @@ struct AdvancedView: View {
         }
         UIApplication.shared.open(url, options: [:], completionHandler: nil)
         shortcutTestNote = "已拉起快捷指令「\(SLCellularRefreshSettings.shortcutName)」"
+    }
+
+    private func testRestoreShortcut() {
+        guard let url = SLCellularRefreshSettings.restoreShortcutURL() else {
+            shortcutTestNote = "恢复数据网快捷指令名称不能为空"
+            return
+        }
+        guard UIApplication.shared.canOpenURL(url) else {
+            shortcutTestNote = "无法打开系统「快捷指令」，请确认已建好同名恢复指令"
+            return
+        }
+        UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        shortcutTestNote = "已拉起恢复数据网快捷指令「\(SLCellularRefreshSettings.restoreShortcutName)」"
     }
 
     // MARK: - 诊断

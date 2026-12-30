@@ -9,8 +9,10 @@ import Foundation
 enum SLCellularRefreshSettings {
     static let enabledKey = "sl.cellularRefresh.enabled"
     static let shortcutNameKey = "sl.cellularRefresh.shortcutName"
+    static let restoreShortcutNameKey = "sl.cellularRefresh.restoreShortcutName"
 
     static let defaultShortcutName = "SL流量续签"
+    static let defaultRestoreShortcutName = "SL恢复数据网"
     static let callbackScheme = "sltool"
     static let callbackHost = "cellular-refresh-ready"
     static let callbackURLString = "sltool://cellular-refresh-ready"
@@ -31,6 +33,26 @@ enum SLCellularRefreshSettings {
             let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
             UserDefaults.standard.set(trimmed.isEmpty ? defaultShortcutName : trimmed, forKey: shortcutNameKey)
         }
+    }
+
+    static var restoreShortcutName: String {
+        get {
+            let raw = (UserDefaults.standard.string(forKey: restoreShortcutNameKey) ?? "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return raw.isEmpty ? defaultRestoreShortcutName : raw
+        }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            UserDefaults.standard.set(trimmed.isEmpty ? defaultRestoreShortcutName : trimmed,
+                                      forKey: restoreShortcutNameKey)
+        }
+    }
+
+    /// 隧道阶段结束后恢复蜂窝数据的快捷指令（只需「设定蜂窝数据 → 打开」）。
+    static func restoreShortcutURL() -> URL? {
+        let name = restoreShortcutName
+        guard !name.isEmpty else { return nil }
+        return URL(string: "shortcuts://run-shortcut?name=\(encodeQueryValue(name))")
     }
 
     /// 严格编码查询值：中文指令名与 URL 中的 `?` `&` 不能被代理或快捷指令截断。

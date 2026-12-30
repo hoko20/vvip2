@@ -2,23 +2,26 @@ import Foundation
 import Network
 import UIKit
 
-/// 无 Wi-Fi 纯流量续签联动协调器。
+/// 无 Wi-Fi 纯流量续签联动协调器（分阶段：外网阶段 / 隧道阶段）。
 ///
+/// 纯蜂窝下 `pdp_ip0` 与 `10.7.0.1` 回环路由互斥，无法同时拥有外网与本机回环。
+/// 因此把一次续签拆成两个不重叠的时间窗：
+/// - 外网阶段（蜂窝数据开）：证书校验、App ID / 描述文件申请等 Apple 门户请求；
+/// - 隧道阶段（蜂窝数据关 + LocalDevVPN 已连）：设备连接、IPA 上传、安装/注入描述文件，
+///   全走本机回环，不需要外网。
 /// 仅在「纯蜂窝流量 + 本机回环隧道不可达 + 用户已开启联动」时拉起系统快捷指令，
-/// 收到 `sltool://cellular-refresh-ready` 回调或有界超时后，轮询隧道是否真正就绪。
-/// 不绕过本机回环隧道，只把「短暂关蜂窝数据清回环路由 + 连 LocalDevVPN + 恢复蜂窝数据」自动化。
+/// 收到 `sltool://cellular-refresh-ready` 回调或有界超时后，轮询隧道是否真正就绪；
+/// 隧道阶段结束后再单独拉起「恢复数据网」指令恢复外网。不绕过本机回环隧道。
 enum SLCellularRefreshCoordinator {
-    /// 等快捷指令回调的上限（切飞行模式 + 连 LocalDevVPN 通常 2~5 秒；
+    /// 等快捷指令回调的上限（关蜂窝数据 + 连 LocalDevVPN 通常 2~5 秒；
     /// 同时给 AppIntents 的 27 秒续签哨兵留足余量）。
     private static let shortcutTimeoutSeconds: Double = 12
     /// 回调后轮询隧道就绪的次数与间隔（16 × 150ms ≈ 2.4s）。
     private static let settleAttempts = 16
     private static let settleIntervalNanos: UInt64 = 150_000_000
-    /// 快捷指令在回调之后才「打开蜂窝数据」恢复外网，最多等 5 秒再交给续签流程。
-    /// 与 12s 回调 + 2.4s 隧道轮询合计 ≈ 19.4s，低于 AppIntents 27s 哨兵。
-    private static let wanWaitTimeoutNanos: UInt64 = 5_000_000_000
+    /// 12s 回调 + 2.4s 隧道轮询合计 ≈ 14.4s，低于 AppIntents 27s 哨兵。
+    /// 回调时刻意保持蜂窝数据关闭，不再等待外网（外网请求已前置到隧道阶段之前）。
     private static let wanPollIntervalNanos: UInt64 = 200_000_000
-    private static let wanPollAttempts = Int(wanWaitTimeoutNanos / wanPollIntervalNanos)
 
     /// 常驻监控外网路径，避免每次等待都新建 NWPathMonitor 并在回调里 cancel/resume 造成挂死。
     private static let wanMonitor: NWPathMonitor = {
@@ -125,8 +128,7 @@ enum SLCellularRefreshCoordinator {
         for attempt in 0..<settleAttempts {
             if Task.isCancelled { return false }
             if probeReachable(peer: peer, ports: servicePorts) {
-                LogStore.shared.info("纯流量联动：本机回环隧道已就绪（第 \(attempt + 1) 次探测）")
-                await waitForInternetBeforeResuming()
+                LogStore.shared.info("纯流量联动：本机回环隧道已就绪（第 \(attempt + 1) 次探测，蜂窝保持关闭）")
                 return true
             }
             if attempt + 1 < settleAttempts {
@@ -141,7 +143,6 @@ enum SLCellularRefreshCoordinator {
         for _ in 0..<settleAttempts {
             if Task.isCancelled { return false }
             if probeReachable(peer: peer, ports: ports) {
-                await waitForInternetBeforeResuming()
                 return true
             }
             lock.lock()
@@ -153,25 +154,57 @@ enum SLCellularRefreshCoordinator {
         return false
     }
 
-    /// 纯流量编排里，快捷指令在「打开 SLtool 回调链接」之后才执行「打开蜂窝数据」，
-    /// 所以回调到达瞬间可能仍无外网；SLtool 紧接着要向 Apple 门户核对证书状态，
-    /// 太早发请求会撞上「似乎已断开与互联网的连接」。这里短暂等待有效 WAN 路由恢复。
-    ///
-    /// 有界轮询常驻 monitor 的 currentPath，不创建局部 monitor、不在 pathUpdateHandler 里
-    /// cancel 或 resume，彻底消除回调与超时竞态导致的挂死；超时直接放行，
-    /// 让后续证书校验层自己的瞬时离线重试兜底，不会卡住任务卡。
-    private static func waitForInternetBeforeResuming() async {
-        for _ in 0..<wanPollAttempts {
+    /// 隧道阶段结束后恢复蜂窝数据（外网），供下一轮 Apple 门户请求使用。
+    /// 仅拉起用户配置的「恢复数据网」快捷指令，不等待回调；3 秒节流防止重复拉起。
+    /// Wi-Fi 或未开启联动时立即返回，零副作用。
+    private static let restoreLock = NSLock()
+    private static var lastRestoreAt: Date = .distantPast
+
+    static func restoreInternet() {
+        guard SLCellularRefreshSettings.enabled, SLLoopbackTunnel.isCellularOnly() else { return }
+        let now = Date()
+        restoreLock.lock()
+        guard now.timeIntervalSince(lastRestoreAt) > 3 else {
+            restoreLock.unlock()
+            return
+        }
+        lastRestoreAt = now
+        restoreLock.unlock()
+        guard let url = SLCellularRefreshSettings.restoreShortcutURL() else { return }
+        LogStore.shared.info("纯流量联动：隧道阶段结束，拉起恢复数据网快捷指令「\(SLCellularRefreshSettings.restoreShortcutName)」")
+        Task { @MainActor in
+            guard UIApplication.shared.canOpenURL(url) else { return }
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        }
+    }
+
+    /// 外网阶段前置：若上一次停在「关蜂窝数据」状态，先恢复蜂窝并等 WAN 就绪再发门户请求。
+    /// 有界轮询常驻 `wanMonitor.currentPath`，不在 pathUpdateHandler 里 cancel/resume，
+    /// 超时直接放行交给证书层重试兜底，不会挂死。
+    static func ensureInternetBeforePortal() async {
+        guard SLCellularRefreshSettings.enabled, SLLoopbackTunnel.isCellularOnly() else { return }
+        if hasInternet() { return }
+        LogStore.shared.info("纯流量联动：外网阶段前无 WAN，先拉起恢复数据网快捷指令")
+        restoreInternet()
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
             if Task.isCancelled { return }
-            let path = wanMonitor.currentPath
-            if path.status == .satisfied,
-               (path.usesInterfaceType(.cellular) || path.usesInterfaceType(.wifi)) {
-                LogStore.shared.info("纯流量联动：外网恢复等待=已就绪")
+            if hasInternet() {
+                LogStore.shared.info("纯流量联动：外网阶段 WAN 已就绪")
                 return
             }
             try? await Task.sleep(nanoseconds: wanPollIntervalNanos)
         }
-        LogStore.shared.info("纯流量联动：外网恢复等待=超时（交给证书层重试兜底）")
+        LogStore.shared.warn("纯流量联动：外网阶段等待 WAN 超时，交给证书层重试兜底")
+    }
+
+    /// 真实外网判据：NWPath 在蜂窝刚关闭时仍可能短暂显示 satisfied，
+    /// 补一次 Apple 门户 IP 的 TCP 探测，避免误判「有外网」而跳过恢复蜂窝。
+    private static func hasInternet() -> Bool {
+        let path = wanMonitor.currentPath
+        guard path.status == .satisfied,
+              (path.usesInterfaceType(.cellular) || path.usesInterfaceType(.wifi)) else { return false }
+        return SLLoopbackTunnel.isReachable(host: "17.0.0.1", port: 443, timeoutMs: 250)
     }
 
     private static func clearPending(gen: UInt64) {

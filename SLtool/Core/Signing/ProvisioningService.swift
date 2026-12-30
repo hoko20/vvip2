@@ -193,7 +193,9 @@ final class ProvisioningService {
                                                                        team: team,
                                                                        session: session)
             let containsOurCert = profile.certificates.contains { $0.serialNumberHex.lowercased() == certificateSerial.lowercased() }
-            let containsOurDevice = profile.deviceIDs.contains(udid)
+            let containsOurDevice = profile.deviceIDs.contains {
+                $0.caseInsensitiveCompare(udid) == .orderedSame
+            }
             if containsOurCert && containsOurDevice {
                 return profile
             }

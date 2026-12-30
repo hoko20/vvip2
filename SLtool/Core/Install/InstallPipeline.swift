@@ -473,9 +473,17 @@ final class InstallPipeline: ObservableObject {
             var bundleID = bundle.bundleIdentifier
             detail = "\(bundle.name) \(bundle.version)"
 
-            // 2. 设备
-            advance(.prepare, "连接设备…")
-            let udid = try await DeviceService.shared.connect(pairing: pairing, settings: settings)
+            // 2. 外网阶段：证书与描述文件申请都要访问 Apple 门户，必须先于设备隧道完成。
+            //    纯蜂窝下隧道阶段会「关闭蜂窝数据」清回环路由，届时整机无外网；
+            //    UDID 优先取配对文件或上次连接缓存，无需先连设备隧道。
+            var udid = pairing.udid ?? DeviceService.shared.udid ?? ""
+            if udid.isEmpty {
+                // 配对文件未带 UDID 且从未连过设备：先连一次隧道拿真实 UDID（仅首次发生）
+                advance(.prepare, "连接设备以获取 UDID…")
+                udid = try await DeviceService.shared.connect(pairing: pairing, settings: settings)
+            } else {
+                await SLCellularRefreshCoordinator.ensureInternetBeforePortal()
+            }
 
             // 3. 证书（重签时强制换新，普通刷新本地有就不联网）
             // 续签/重签只换描述文件，不再强制换证书。
@@ -634,6 +642,14 @@ final class InstallPipeline: ObservableObject {
                 }
             }
 
+            // 4.2.1 隧道阶段：现在才连接设备（纯蜂窝联动在这里关蜂窝数据 + 连 LocalDevVPN）。
+            //         后续签名、打包、IPA 上传、安装指令全走本机回环，不再需要外网。
+            advance(.prepare, "连接设备…")
+            let liveUDID = try await DeviceService.shared.connect(pairing: pairing, settings: settings)
+            if !udid.isEmpty, udid.caseInsensitiveCompare(liveUDID) != .orderedSame {
+                LogStore.shared.warn("配对文件 UDID \(udid) 与设备实际 UDID \(liveUDID) 不一致，以设备为准")
+            }
+
             // 4.3 把签名证书信息写进包内（对应 embedSigningCert）
             try Self.embedSigningCert(into: appURL, certificate: certificate)
 
@@ -712,8 +728,12 @@ final class InstallPipeline: ObservableObject {
                 try await DeviceService.shared.install(ipaData: data, bundleID: bundleID)
             }
 
+            // 隧道阶段结束，恢复蜂窝数据供下一轮 Apple 门户请求使用（Wi-Fi / 未开联动时无副作用）
+            SLCellularRefreshCoordinator.restoreInternet()
             return record
         } catch {
+            // 失败也可能停在「关蜂窝数据」状态，必须恢复外网，否则用户接下来连登录/刷新都做不了
+            SLCellularRefreshCoordinator.restoreInternet()
             // 复用暂存时出错，说明目录可能被改坏，丢掉以便下次重新解包
             if let previous, let root = Self.stagingRoot(for: previous.bundleIdentifier) {
                 try? FileManager.default.removeItem(at: root)
@@ -960,7 +980,9 @@ final class InstallPipeline: ObservableObject {
         func valid(_ data: Data?, expected: String) -> ProvisioningProfile? {
             guard let data, let profile = try? ProvisioningProfile(data: data) else { return nil }
             guard profile.expirationDate > Date().addingTimeInterval(3600) else { return nil }
-            guard profile.deviceIDs.contains(udid) else { return nil }
+            // UDID 可能来自配对文件（门户常存小写）或设备（大写），必须忽略大小写，
+            // 否则分阶段前置后会把有效描述文件误判为不可用，导致每次刷新都重新申请。
+            guard profile.deviceIDs.contains(where: { $0.caseInsensitiveCompare(udid) == .orderedSame }) else { return nil }
             // 前缀变了就必须重新申请，否则签名身份与包名不符会被 installd 拒绝
             guard profile.bundleIdentifier == expected else { return nil }
             guard profile.certificates.contains(where: { $0.serialNumberHex == certificateSerial }) else { return nil }
