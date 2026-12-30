@@ -17,6 +17,15 @@ enum SLCellularRefreshCoordinator {
     /// 快捷指令在回调之后才「打开蜂窝数据」恢复外网，最多等 5 秒再交给续签流程。
     /// 与 12s 回调 + 2.4s 隧道轮询合计 ≈ 19.4s，低于 AppIntents 27s 哨兵。
     private static let wanWaitTimeoutNanos: UInt64 = 5_000_000_000
+    private static let wanPollIntervalNanos: UInt64 = 200_000_000
+    private static let wanPollAttempts = Int(wanWaitTimeoutNanos / wanPollIntervalNanos)
+
+    /// 常驻监控外网路径，避免每次等待都新建 NWPathMonitor 并在回调里 cancel/resume 造成挂死。
+    private static let wanMonitor: NWPathMonitor = {
+        let monitor = NWPathMonitor()
+        monitor.start(queue: DispatchQueue.global(qos: .utility))
+        return monitor
+    }()
 
     private static let lock = NSLock()
     private static var generation: UInt64 = 0
@@ -147,38 +156,21 @@ enum SLCellularRefreshCoordinator {
     /// 所以回调到达瞬间可能仍无外网；SLtool 紧接着要向 Apple 门户核对证书状态，
     /// 太早发请求会撞上「似乎已断开与互联网的连接」。这里短暂等待有效 WAN 路由恢复。
     ///
-    /// 用一次 NWPathMonitor 订阅而非反复建损坏检查器；超时也直接放行，
+    /// 有界轮询常驻 monitor 的 currentPath，不创建局部 monitor、不在 pathUpdateHandler 里
+    /// cancel 或 resume，彻底消除回调与超时竞态导致的挂死；超时直接放行，
     /// 让后续证书校验层自己的瞬时离线重试兜底，不会卡住任务卡。
     private static func waitForInternetBeforeResuming() async {
-        let hasWAN = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-            let monitor = NWPathMonitor()
-            let finishLock = NSLock()
-            var resumed = false
-            // 强捕获 monitor：它是局部对象，若无强引用会在闭包返回后立刻释放，
-            // pathUpdateHandler 永远不会回调；cancel 后底层队列/句柄已释放。
-            // 锁内只决定胜负，避免 pathUpdateHandler 与超时 Task 重复 resume。
-            let finish: (Bool) -> Void = { ok in
-                finishLock.lock()
-                guard !resumed else { finishLock.unlock(); return }
-                resumed = true
-                finishLock.unlock()
-                monitor.cancel()
-                continuation.resume(returning: ok)
+        for _ in 0..<wanPollAttempts {
+            if Task.isCancelled { return }
+            let path = wanMonitor.currentPath
+            if path.status == .satisfied,
+               (path.usesInterfaceType(.cellular) || path.usesInterfaceType(.wifi)) {
+                LogStore.shared.info("纯流量联动：外网恢复等待=已就绪")
+                return
             }
-            monitor.pathUpdateHandler = { path in
-                guard path.status == .satisfied else { return }
-                // utun 自身可能让 path.satisfied，必须确认真实 WAN 接口在线
-                if path.usesInterfaceType(.cellular) || path.usesInterfaceType(.wifi) {
-                    finish(true)
-                }
-            }
-            monitor.start(queue: DispatchQueue.global(qos: .utility))
-            Task {
-                try? await Task.sleep(nanoseconds: wanWaitTimeoutNanos)
-                finish(false)
-            }
+            try? await Task.sleep(nanoseconds: wanPollIntervalNanos)
         }
-        LogStore.shared.info("纯流量联动：外网恢复等待=\(hasWAN ? "已就绪" : "超时（交给证书层重试兜底）")")
+        LogStore.shared.info("纯流量联动：外网恢复等待=超时（交给证书层重试兜底）")
     }
 
     private static func clearPending(gen: UInt64) {
@@ -188,8 +180,11 @@ enum SLCellularRefreshCoordinator {
             return
         }
         waitingGeneration = nil
+        let continuation = pendingContinuation
         pendingContinuation = nil
         lock.unlock()
+        // 超时路径必须解挂，否则 withCheckedContinuation 永不返回，诊断卡一直「测试中…」。
+        continuation?.resume(returning: false)
     }
 
     private static func probeReachable(peer: String, port: UInt16) -> Bool {
