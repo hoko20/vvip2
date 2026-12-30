@@ -63,9 +63,10 @@ enum SLCellularRefreshCoordinator {
     /// 确保本机回环隧道可达。
     /// - Returns: `true` 表示隧道已就绪；`false` 表示不满足联动条件、无法拉起快捷指令或超时。
     static func ensureTunnelReady(peer: String,
-                                  servicePort: UInt16,
+                                  servicePorts: [UInt16],
                                   skipInitialProbe: Bool = false) async -> Bool {
-        if !skipInitialProbe, probeReachable(peer: peer, port: servicePort) {
+        guard !servicePorts.isEmpty else { return false }
+        if !skipInitialProbe, probeReachable(peer: peer, ports: servicePorts) {
             return true
         }
         guard SLCellularRefreshSettings.enabled, SLLoopbackTunnel.isCellularOnly() else {
@@ -88,7 +89,7 @@ enum SLCellularRefreshCoordinator {
         if pendingContinuation != nil || waitingGeneration != nil {
             let existingGen = waitingGeneration
             lock.unlock()
-            return await waitForExisting(gen: existingGen, peer: peer, port: servicePort)
+            return await waitForExisting(gen: existingGen, peer: peer, ports: servicePorts)
         }
         generation &+= 1
         let gen = generation
@@ -123,7 +124,7 @@ enum SLCellularRefreshCoordinator {
         LogStore.shared.info("纯流量联动：快捷指令回调到达=\(callbackArrived)，开始轮询本机回环隧道")
         for attempt in 0..<settleAttempts {
             if Task.isCancelled { return false }
-            if probeReachable(peer: peer, port: servicePort) {
+            if probeReachable(peer: peer, ports: servicePorts) {
                 LogStore.shared.info("纯流量联动：本机回环隧道已就绪（第 \(attempt + 1) 次探测）")
                 await waitForInternetBeforeResuming()
                 return true
@@ -136,10 +137,10 @@ enum SLCellularRefreshCoordinator {
         return false
     }
 
-    private static func waitForExisting(gen: UInt64?, peer: String, port: UInt16) async -> Bool {
+    private static func waitForExisting(gen: UInt64?, peer: String, ports: [UInt16]) async -> Bool {
         for _ in 0..<settleAttempts {
             if Task.isCancelled { return false }
-            if probeReachable(peer: peer, port: port) {
+            if probeReachable(peer: peer, ports: ports) {
                 await waitForInternetBeforeResuming()
                 return true
             }
@@ -187,10 +188,12 @@ enum SLCellularRefreshCoordinator {
         continuation?.resume(returning: false)
     }
 
-    private static func probeReachable(peer: String, port: UInt16) -> Bool {
+    private static func probeReachable(peer: String, ports: [UInt16]) -> Bool {
         guard SLLoopbackTunnel.hasUTunInterface() else { return false }
-        for _ in 0..<2 {
-            if SLLoopbackTunnel.isReachable(host: peer, port: port, timeoutMs: 800) { return true }
+        for port in ports {
+            for _ in 0..<2 {
+                if SLLoopbackTunnel.isReachable(host: peer, port: port, timeoutMs: 800) { return true }
+            }
         }
         return false
     }

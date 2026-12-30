@@ -120,6 +120,11 @@ final class DeviceService: ObservableObject {
     /// 最近一次成功连接用的配对与设置：注入失败重建通道时直接复用
     private var lastPairing: PairingFile?
     private var lastSettings: Settings?
+    /// 上次预检通过的实际 remotepairingd 端口（Bonjour 与隧道转发端口可能不一致）
+    private var activeRPPort: UInt16 = MinimuxerConstants.remotePairingPort
+    /// 仅当 IPA 上传 / installd 安装指令 / 描述文件注入正在通过隧道传输时为 true。
+    /// 此时绝不能拉起纯流量快捷指令（会关蜂窝数据并拆掉 LocalDevVPN 隧道）。
+    private var tunnelDataTransferActive = false
 
     private init() {
         // 上一次连接失败的红字不应该一直挂到下次手动重试：
@@ -153,8 +158,20 @@ final class DeviceService: ObservableObject {
         }
 
         let startedAt = Date()
-        var rpPort: UInt16 = MinimuxerConstants.remotePairingPort
-        var discoveredRPPort: UInt16? = nil
+        let peer = settings.overrideTunnelPeerIP.isEmpty ? "10.7.0.1" : settings.overrideTunnelPeerIP
+        var rpPort = activeRPPort
+
+        // 已就绪且隧道当前真的可达时直接复用，不重走 Bonjour 与 preflight：
+        // 「测试设备连接」成功后紧接着安装，重复拆建隧道是纯蜂窝下抖动的主要来源。
+        if state == .ready, let udid, SLLoopbackTunnel.hasUTunInterface(),
+           probeTunnelOnce(peer: peer, servicePort: rpPort) {
+            Minimuxer.shared.set(MinimuxerParams(remotePairingPort: rpPort))
+            await Minimuxer.shared.network.refreshEndpoint()
+            let elapsed = String(format: "%.1f", Date().timeIntervalSince(startedAt))
+            LogStore.shared.info("复用已就绪设备通道（耗时 \(elapsed) 秒，端口 \(rpPort)）")
+            return udid
+        }
+
         do {
             // 必须在 bind 之前：bindConnectionConfig 内部会立即做一次 TCP 探测，
             // 沿用旧的 8000ms 超时会让不可达地址空等 8 秒。
@@ -162,28 +179,22 @@ final class DeviceService: ObservableObject {
 
             // iOS 的 remotepairingd 端口不固定：从 49152 起顺序分配，被其它服务占用时会顺延
             // （实测可见 55021 等）；连到被占用的 49152 会 TCP 成功但首包即 RST（errno 54）。
-            // 先问 Bonjour 本机 _remotepairing._tcp，回环隧道用真实端口。
-            discoveredRPPort = await SLNativeInstaller.discoverRemotePairingPort(timeout: 2.0)
-            rpPort = discoveredRPPort ?? MinimuxerConstants.remotePairingPort
-            if let discoveredRPPort {
-                LogStore.shared.info("Bonjour 发现系统远程配对端口：\(discoveredRPPort)")
-                Minimuxer.shared.set(MinimuxerParams(remotePairingPort: discoveredRPPort))
-            }
-
-            let peer = settings.overrideTunnelPeerIP.isEmpty ? "10.7.0.1" : settings.overrideTunnelPeerIP
-            // Bonjour 没发现时再做隧道端口扫描。
-            if discoveredRPPort == nil {
-                if let found = await SLLoopbackTunnel.resolveRemotePairingPort(host: peer) {
-                    rpPort = found
-                }
-                Minimuxer.shared.set(MinimuxerParams(remotePairingPort: rpPort))
-                if rpPort != MinimuxerConstants.remotePairingPort {
-                    LogStore.shared.info("发现 remotepairingd 动态端口：\(rpPort)")
+            // 先问 Bonjour 本机 _remotepairing._tcp；Bonjour 端口与隧道转发端口不一致时，
+            // 由 preflightTunnel 在候选端口中挑真正可达的那个。
+            if let discovered = await SLNativeInstaller.discoverRemotePairingPort(timeout: 2.0) {
+                rpPort = discovered
+                LogStore.shared.info("Bonjour 发现系统远程配对端口：\(discovered)")
+            } else if let found = await SLLoopbackTunnel.resolveRemotePairingPort(host: peer) {
+                rpPort = found
+                if found != MinimuxerConstants.remotePairingPort {
+                    LogStore.shared.info("发现 remotepairingd 动态端口：\(found)")
                 }
             }
 
-            try await preflightTunnel(peer: peer, servicePort: rpPort,
-                                      allowCellularRefresh: allowCellularRefresh)
+            rpPort = try await preflightTunnel(peer: peer, servicePort: rpPort,
+                                               allowCellularRefresh: allowCellularRefresh)
+            activeRPPort = rpPort
+            Minimuxer.shared.set(MinimuxerParams(remotePairingPort: rpPort))
 
             // 配对未变化时直接复用 .ready，避免每次刷新都重走 DDI 挂载。
             if state == .ready, let udid {
@@ -208,46 +219,72 @@ final class DeviceService: ObservableObject {
         }
     }
 
-    /// 连接前快速判定本机回环隧道是否可用（不启动设备握手）。
+    /// 连接前快速判定本机回环隧道是否可用（不启动设备握手），返回实际可达的 remotepairingd 端口。
     /// 纯蜂窝流量且用户开启「纯流量续签联动」时，先拉起系统快捷指令恢复隧道；
-    /// 但安装任务进行中或通道重建时不联动，避免快捷指令「关闭蜂窝数据 / 重启 VPN」
-    /// 切断正在上传或安装的隧道。
+    /// 但隧道正在传输 IPA / 安装指令或通道重建时不联动，避免快捷指令「关闭蜂窝数据 / 重启 VPN」
+    /// 切断正在进行的传输。安装刚进入「连接设备」阶段时还没有数据流，允许联动自愈。
     private func preflightTunnel(peer: String, servicePort: UInt16,
-                                 allowCellularRefresh: Bool = true) async throws {
-        var reachable = probeTunnelOnce(peer: peer, servicePort: servicePort)
-        if !reachable && allowCellularRefresh {
-            let taskRunning = await MainActor.run {
-                AppModel.shared.activeTask?.running ?? false
+                                 allowCellularRefresh: Bool = true) async throws -> UInt16 {
+        let ports = candidatePorts(preferred: servicePort)
+        if probeTunnelOnce(peer: peer, servicePort: servicePort) {
+            LogStore.shared.info("本机回环隧道预检通过：\(peer):\(servicePort)")
+            return servicePort
+        }
+        // 传输中 / 通道重建：绝不拉快捷指令，只做无副作用的候选端口回退。
+        if !allowCellularRefresh || tunnelDataTransferActive {
+            if let live = await resolveReachablePort(peer: peer, preferred: servicePort, allowScan: true) {
+                LogStore.shared.info("本机回环隧道预检通过（端口回退）：\(peer):\(live)")
+                return live
             }
-            if taskRunning {
-                LogStore.shared.info("安装任务进行中，跳过纯流量联动以免切断安装通道")
-            } else {
-                let recovered = await SLCellularRefreshCoordinator.ensureTunnelReady(
-                    peer: peer,
-                    servicePort: servicePort,
-                    skipInitialProbe: true
-                )
-                if recovered {
-                    LogStore.shared.info("纯流量联动：本机回环隧道预检通过：\(peer):\(servicePort)")
-                    reachable = true
-                }
+            if tunnelDataTransferActive {
+                LogStore.shared.info("隧道正在传输安装数据，跳过纯流量联动以免切断安装通道")
+            }
+        } else {
+            // 保持 0.6.508 的快速路径：首选端口不通就立刻联动，不做多端口扫描拖慢速度。
+            let recovered = await SLCellularRefreshCoordinator.ensureTunnelReady(
+                peer: peer,
+                servicePorts: ports,
+                skipInitialProbe: true
+            )
+            if recovered {
+                let live = await resolveReachablePort(peer: peer, preferred: servicePort, allowScan: false)
+                    ?? servicePort
+                LogStore.shared.info("纯流量联动：本机回环隧道预检通过：\(peer):\(live)")
+                return live
             }
         }
-        guard reachable else {
-            if !SLLoopbackTunnel.hasUTunInterface() {
-                throw SLToolError.deviceUnavailable(
-                    "没有检测到本机回环隧道（utun）。请打开 Clash Mi / Clash Meta 并启用 Loopback，或打开 LocalDevVPN 后重试"
-                )
-            }
-            let cellularLinked = SLCellularRefreshSettings.enabled && SLLoopbackTunnel.isCellularOnly()
-            let hint = cellularLinked
-                ? "已开启纯流量联动，若刚运行过快捷指令请稍候重试；也可到「设置 → 连接」核对快捷指令与隧道配置"
-                : "请连接 Wi-Fi 后重试，并确认本机回环 VPN（Clash Mi / Clash Meta 的 Loopback，或 LocalDevVPN）已连接、「覆盖隧道对端 IP」与隧道回环地址一致；纯数据网不支持"
+        guard SLLoopbackTunnel.hasUTunInterface() else {
             throw SLToolError.deviceUnavailable(
-                "回环隧道对端 \(peer)（\(servicePort)）不可达。\(hint)"
+                "没有检测到本机回环隧道（utun）。请打开 Clash Mi / Clash Meta 并启用 Loopback，或打开 LocalDevVPN 后重试"
             )
         }
-        LogStore.shared.info("本机回环隧道预检通过：\(peer):\(servicePort)")
+        let cellularLinked = SLCellularRefreshSettings.enabled && SLLoopbackTunnel.isCellularOnly()
+        let hint = cellularLinked
+            ? "已开启纯流量联动，若刚运行过快捷指令请稍候重试；也可到「设置 → 连接」核对快捷指令与隧道配置"
+            : "请连接 Wi-Fi 后重试，并确认本机回环 VPN（Clash Mi / Clash Meta 的 Loopback，或 LocalDevVPN）已连接、「覆盖隧道对端 IP」与隧道回环地址一致；纯数据网不支持"
+        throw SLToolError.deviceUnavailable(
+            "回环隧道对端 \(peer)（\(ports.map({ String($0) }).joined(separator: "/"))）不可达。\(hint)"
+        )
+    }
+
+    /// Bonjour 通告端口可能与隧道实际转发端口不一致，候选里始终带上默认 49152。
+    private func candidatePorts(preferred: UInt16) -> [UInt16] {
+        var ports: [UInt16] = [preferred]
+        if preferred != MinimuxerConstants.remotePairingPort {
+            ports.append(MinimuxerConstants.remotePairingPort)
+        }
+        return ports
+    }
+
+    /// 按候选端口顺序探测真正可达的 remotepairingd 端口，必要时回退到动态端口扫描。
+    private func resolveReachablePort(peer: String, preferred: UInt16, allowScan: Bool) async -> UInt16? {
+        for port in candidatePorts(preferred: preferred) {
+            if probeTunnelOnce(peer: peer, servicePort: port) { return port }
+        }
+        if allowScan {
+            return await SLLoopbackTunnel.resolveRemotePairingPort(host: peer)
+        }
+        return nil
     }
 
     /// 两轮 800ms 探测，避免回环首次建连慢导致的假阴性。
@@ -303,6 +340,8 @@ final class DeviceService: ObservableObject {
     ///   自身覆盖安装要用它在 installd 接管前让出前台；普通安装传 nil。
     func install(ipaData: Data, bundleID: String, onUploaded: (() -> Void)? = nil) async throws {
         LogStore.shared.info("上传 IPA（\(ipaData.count / 1024) KB）")
+        tunnelDataTransferActive = true
+        defer { tunnelDataTransferActive = false }
         do {
             try await Minimuxer.shared.core.sendIpaAfc(bundleId: bundleID, ipaBytes: ipaData)
         } catch {
@@ -329,6 +368,8 @@ final class DeviceService: ObservableObject {
     /// 这是 Gnoix / SideStore 的经典刷新方式：应用本体和签名都不动。
     func installProvisioningProfile(_ data: Data) async throws {
         LogStore.shared.info("注入描述文件（\(data.count / 1024) KB）")
+        tunnelDataTransferActive = true
+        defer { tunnelDataTransferActive = false }
         do {
             try await Minimuxer.shared.core.installProvisioningProfile(profile: data)
         } catch {
@@ -505,12 +546,15 @@ final class DeviceService: ObservableObject {
                 if case .noVPN = error {
                     throw SLToolError.deviceUnavailable(lastError)
                 }
-                // 隧道已连但对端 IP 不对时没必要空等 6 轮 × 2 秒，
-                // 留一轮给网络监听更新 endpoint 后立即给出明确提示。
+                // 隧道已连但对端 IP 不对或纯蜂窝路由刚切换时，先主动刷新 endpoint 再重试；
+                // 仍持续找不到设备地址才给出明确提示，避免偶发抖动误报。
                 if attempt >= 1, case .noDevice = error {
-                    throw SLToolError.deviceUnavailable(
-                        "找不到设备地址 · 请确认本机回环隧道已连上，且「覆盖隧道对端 IP」与隧道回环地址一致（默认 10.7.0.1）"
-                    )
+                    await Minimuxer.shared.network.refreshEndpoint()
+                    if attempt >= 3 {
+                        throw SLToolError.deviceUnavailable(
+                            "找不到设备地址 · 请确认本机回环隧道已连上，且「覆盖隧道对端 IP」与隧道回环地址一致（默认 10.7.0.1）"
+                        )
+                    }
                 }
                 if attempt >= 1, case .notReachable = error {
                     throw SLToolError.deviceUnavailable(lastError)
