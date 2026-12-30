@@ -139,7 +139,8 @@ final class DeviceService: ObservableObject {
 
     var isReady: Bool { state == .ready }
 
-    func connect(pairing: PairingFile, settings: Settings) async throws -> String {
+    func connect(pairing: PairingFile, settings: Settings,
+                 allowCellularRefresh: Bool = true) async throws -> String {
         lastPairing = pairing
         lastSettings = settings
 
@@ -181,7 +182,8 @@ final class DeviceService: ObservableObject {
                 }
             }
 
-            try await preflightTunnel(peer: peer, servicePort: rpPort)
+            try await preflightTunnel(peer: peer, servicePort: rpPort,
+                                      allowCellularRefresh: allowCellularRefresh)
 
             // 配对未变化时直接复用 .ready，避免每次刷新都重走 DDI 挂载。
             if state == .ready, let udid {
@@ -207,18 +209,28 @@ final class DeviceService: ObservableObject {
     }
 
     /// 连接前快速判定本机回环隧道是否可用（不启动设备握手）。
-    /// 纯蜂窝流量且用户开启「纯流量续签联动」时，先拉起系统快捷指令恢复隧道。
-    private func preflightTunnel(peer: String, servicePort: UInt16) async throws {
+    /// 纯蜂窝流量且用户开启「纯流量续签联动」时，先拉起系统快捷指令恢复隧道；
+    /// 但安装任务进行中或通道重建时不联动，避免快捷指令「关闭蜂窝数据 / 重启 VPN」
+    /// 切断正在上传或安装的隧道。
+    private func preflightTunnel(peer: String, servicePort: UInt16,
+                                 allowCellularRefresh: Bool = true) async throws {
         var reachable = probeTunnelOnce(peer: peer, servicePort: servicePort)
-        if !reachable {
-            let recovered = await SLCellularRefreshCoordinator.ensureTunnelReady(
-                peer: peer,
-                servicePort: servicePort,
-                skipInitialProbe: true
-            )
-            if recovered {
-                LogStore.shared.info("纯流量联动：本机回环隧道预检通过：\(peer):\(servicePort)")
-                reachable = true
+        if !reachable && allowCellularRefresh {
+            let taskRunning = await MainActor.run {
+                AppModel.shared.activeTask?.running ?? false
+            }
+            if taskRunning {
+                LogStore.shared.info("安装任务进行中，跳过纯流量联动以免切断安装通道")
+            } else {
+                let recovered = await SLCellularRefreshCoordinator.ensureTunnelReady(
+                    peer: peer,
+                    servicePort: servicePort,
+                    skipInitialProbe: true
+                )
+                if recovered {
+                    LogStore.shared.info("纯流量联动：本机回环隧道预检通过：\(peer):\(servicePort)")
+                    reachable = true
+                }
             }
         }
         guard reachable else {
@@ -343,7 +355,8 @@ final class DeviceService: ObservableObject {
         try? await Minimuxer.shared.emproxy.stop()
         // 给系统一点时间释放旧的 misagent / RSD 会话，立刻重连容易撞回同一个拒绝。
         try? await Task.sleep(nanoseconds: 1_000_000_000)
-        return try await connect(pairing: pairing, settings: settings)
+        // 通道重建发生在上传/安装中途，禁止拉起纯流量快捷指令（会切网络并拆隧道）。
+        return try await connect(pairing: pairing, settings: settings, allowCellularRefresh: false)
     }
 
     /// 为已安装应用启用 JIT（attach 调试器后由系统放开内存限制）。
