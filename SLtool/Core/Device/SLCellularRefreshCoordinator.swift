@@ -174,7 +174,7 @@ enum SLCellularRefreshCoordinator {
         lastRestoreAt = now
         restoreLock.unlock()
         guard let url = SLCellularRefreshSettings.restoreShortcutURL() else { return }
-        LogStore.shared.info("纯流量联动：隧道阶段结束，拉起恢复数据网快捷指令「\(SLCellularRefreshSettings.restoreShortcutName)」")
+        LogStore.shared.info("纯流量联动：拉起恢复数据网快捷指令「\(SLCellularRefreshSettings.restoreShortcutName)」")
         Task { @MainActor in
             guard UIApplication.shared.canOpenURL(url) else { return }
             UIApplication.shared.open(url, options: [:], completionHandler: nil)

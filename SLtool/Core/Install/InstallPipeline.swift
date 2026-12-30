@@ -476,7 +476,7 @@ final class InstallPipeline: ObservableObject {
             // 2. 外网阶段：证书与描述文件申请都要访问 Apple 门户，必须先于设备隧道完成。
             //    纯蜂窝下隧道阶段会「关闭蜂窝数据」清回环路由，届时整机无外网；
             //    UDID 优先取配对文件或上次连接缓存，无需先连设备隧道。
-            var udid = pairing.udid ?? DeviceService.shared.udid ?? ""
+            var udid = pairing.udid ?? DeviceService.shared.udid ?? DeviceService.cachedUDID(for: pairing) ?? ""
             if udid.isEmpty {
                 // 配对文件未带 UDID 且从未连过设备：先连一次隧道拿真实 UDID（仅首次发生）
                 advance(.prepare, "连接设备以获取 UDID…")

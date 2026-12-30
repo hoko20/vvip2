@@ -126,6 +126,26 @@ final class DeviceService: ObservableObject {
     /// 此时绝不能拉起纯流量快捷指令（会关蜂窝数据并拆掉 LocalDevVPN 隧道）。
     private var tunnelDataTransferActive = false
 
+    /// 设备 UDID 持久化缓存：远程配对文件通常不含 UDID 键，
+    /// 若不缓存，每次冷启动都要先连一次隧道拿 UDID，纯蜂窝联动会多跑一轮快捷指令。
+    /// 按配对文件 identifier 分键，换设备/换配对文件时缓存自动失效。
+    private static let udidCachePrefix = "sl.device.udid."
+
+    static func cachedUDID(for pairing: PairingFile) -> String? {
+        guard let key = udidCacheKey(for: pairing) else { return nil }
+        return UserDefaults.standard.string(forKey: key)
+    }
+
+    private static func saveCachedUDID(_ udid: String, for pairing: PairingFile) {
+        guard !udid.isEmpty, let key = udidCacheKey(for: pairing) else { return }
+        UserDefaults.standard.set(udid, forKey: key)
+    }
+
+    private static func udidCacheKey(for pairing: PairingFile) -> String? {
+        guard let identifier = pairing.identifier, !identifier.isEmpty else { return nil }
+        return udidCachePrefix + identifier
+    }
+
     private init() {
         // 上一次连接失败的红字不应该一直挂到下次手动重试：
         // 用户切出去打开 LocalDevVPN 再回来时，状态应回到「未连接」，
@@ -331,6 +351,7 @@ final class DeviceService: ObservableObject {
         try await Minimuxer.shared.core.mountDDI(docsPath: AppPaths.documents.path)
 
         udid = id
+        Self.saveCachedUDID(id, for: pairing)
         state = .ready
         LogStore.shared.info("设备已连接 UDID \(id)")
         return id
