@@ -1231,7 +1231,7 @@ struct ContainerView: View {
             if primary {
                 toast = "窗口已达上限（\(MultiTaskRegistry.maxConcurrent)），请先结束一个后台窗口"
             } else {
-                presentError("最多同时开 \(MultiTaskRegistry.maxConcurrent) 个窗口。请先到「设置 - 容器 - 多窗口」结束一个。")
+                presentError("最多同时开 \(MultiTaskRegistry.maxConcurrent) 个窗口。请先在左侧快捷栏长按图标关闭一个窗口。")
             }
             return .blocked
         }

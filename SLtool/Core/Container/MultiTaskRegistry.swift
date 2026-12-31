@@ -62,7 +62,7 @@ final class MultiTaskRegistry {
             throw SLToolError.message("「\(name)」已经有一个独立窗口在运行。同一个应用只允许开一个多窗口（每个窗口约 200MB）。")
         }
         guard entries.count < Self.maxConcurrent else {
-            throw SLToolError.message("最多同时开 \(Self.maxConcurrent) 个窗口（每个窗口都会常驻一份运行时）。请先结束一个：设置 - 容器 - 多窗口。")
+            throw SLToolError.message("最多同时开 \(Self.maxConcurrent) 个窗口（每个窗口都会常驻一份运行时）。请先在左侧快捷栏长按图标关闭一个窗口。")
         }
         entries.append(Entry(bundleID: bundleID,
                              name: name,
