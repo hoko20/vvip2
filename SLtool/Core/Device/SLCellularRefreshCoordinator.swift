@@ -267,8 +267,8 @@ enum SLCellularRefreshCoordinator {
             }
             try? await Task.sleep(nanoseconds: wanPollIntervalNanos)
         }
-        // 超时后清掉冷却，避免把前置自愈的节流遗留到隧道结束的恢复上。
-        clearRestoreCooldown()
+        // 超时不清冷却：隧道后恢复走独立的 1.5 秒短防抖，不需要清 8 秒冷却；
+        // 若在此清掉，外层 catch 的失败兜底会在几秒内重复拉起「恢复数据网」。
         LogStore.shared.warn("纯流量联动：外网阶段等待 WAN 超时，交给证书层重试兜底")
     }
 

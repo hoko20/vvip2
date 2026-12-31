@@ -393,6 +393,11 @@ final class InstallPipeline: ObservableObject {
         try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: workspace) }
 
+        // 是否已进入隧道阶段（联动已关蜂窝数据）。失败兜底据此选择恢复节流：
+        // 未进隧道时用 8 秒前置冷却，避免刚拉过「恢复数据网」又重复拉一次；
+        // 已进隧道时用 1.5 秒短防抖，确保手机不会停在关蜂窝无外网状态。
+        var tunnelPhaseEntered = false
+
         do {
             // 1. 解包（刷新时优先复用上次的解包目录）
             let stagingRoot = Self.stagingRoot(for: previous?.bundleIdentifier)
@@ -651,6 +656,7 @@ final class InstallPipeline: ObservableObject {
             // 4.2.1 隧道阶段：现在才连接设备（纯蜂窝联动在这里关蜂窝数据 + 连 LocalDevVPN）。
             //         后续签名、打包、IPA 上传、安装指令全走本机回环，不再需要外网。
             advance(.prepare, "连接设备…")
+            tunnelPhaseEntered = true
             let liveUDID = try await DeviceService.shared.connect(pairing: pairing, settings: settings)
             if !udid.isEmpty, udid.caseInsensitiveCompare(liveUDID) != .orderedSame {
                 LogStore.shared.warn("配对文件 UDID \(udid) 与设备实际 UDID \(liveUDID) 不一致，以设备为准")
@@ -741,8 +747,9 @@ final class InstallPipeline: ObservableObject {
             SLCellularRefreshCoordinator.restoreInternet(afterTunnel: true)
             return record
         } catch {
-            // 失败也可能停在「关蜂窝数据」状态，必须恢复外网，否则用户接下来连登录/刷新都做不了
-            SLCellularRefreshCoordinator.restoreInternet(afterTunnel: true)
+            // 失败也可能停在「关蜂窝数据」状态，必须恢复外网，否则用户接下来连登录/刷新都做不了；
+            // 但未进隧道阶段的前置失败沿用 8 秒冷却，避免与前一次恢复指令重复。
+            SLCellularRefreshCoordinator.restoreInternet(afterTunnel: tunnelPhaseEntered)
             // 复用暂存时出错，说明目录可能被改坏，丢掉以便下次重新解包
             if let previous, let root = Self.stagingRoot(for: previous.bundleIdentifier) {
                 try? FileManager.default.removeItem(at: root)
