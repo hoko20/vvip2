@@ -98,6 +98,9 @@ struct RootView: View {
             if SLContainerRuntime.guestLaunchDidFail() {
                 tab = .container
             }
+            // 冷启动自愈：自身覆盖安装重启可能打断最后一次恢复数据网指令，
+            // 开关开启且无 Wi-Fi 无外网时自动拉起恢复指令（默认关，Wi-Fi 下零副作用）。
+            SLCellularRefreshCoordinator.restoreInternetOnLaunchIfNeeded()
             // 冷启动也检查一次：身份不一致就自动对齐，描述文件快到期就自动续签。
             // 「跟 SideStore 一样」靠的就是这里 + 下面的回到前台。
             model.autoMaintainSigning(force: true)

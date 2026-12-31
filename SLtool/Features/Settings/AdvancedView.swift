@@ -9,6 +9,7 @@ struct AdvancedView: View {
     @State private var testOK = false
 
     @AppStorage("sl.cellularRefresh.enabled") private var cellularEnabled = false
+    @AppStorage("sl.cellularRefresh.startupRestore") private var startupRestoreEnabled = false
     @AppStorage("sl.cellularRefresh.shortcutName") private var cellularShortcutName = SLCellularRefreshSettings.defaultShortcutName
     @AppStorage("sl.cellularRefresh.restoreShortcutName") private var restoreShortcutName = SLCellularRefreshSettings.defaultRestoreShortcutName
     @State private var copiedTag: String?
@@ -111,6 +112,16 @@ struct AdvancedView: View {
 
                 Toggle("检测到纯流量时自动联动快捷指令", isOn: $cellularEnabled)
                     .font(.system(size: 12, weight: .medium))
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("启动时自动恢复数据网", isOn: $startupRestoreEnabled)
+                        .font(.system(size: 12, weight: .medium))
+                        .disabled(!cellularEnabled)
+                    Text("默认关闭。自身续签重启后若停在关蜂窝状态，开启后冷启动检测到无 Wi-Fi 且无外网时自动运行「恢复数据网」指令；Wi-Fi 下不触发。需先开启上方联动。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
 
                 VStack(alignment: .leading, spacing: 6) {
                     Text("快捷指令名称")

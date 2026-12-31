@@ -10,6 +10,7 @@ enum SLCellularRefreshSettings {
     static let enabledKey = "sl.cellularRefresh.enabled"
     static let shortcutNameKey = "sl.cellularRefresh.shortcutName"
     static let restoreShortcutNameKey = "sl.cellularRefresh.restoreShortcutName"
+    static let startupRestoreKey = "sl.cellularRefresh.startupRestore"
 
     static let defaultShortcutName = "SL流量续签"
     static let defaultRestoreShortcutName = "SL恢复数据网"
@@ -21,6 +22,13 @@ enum SLCellularRefreshSettings {
     static var enabled: Bool {
         get { UserDefaults.standard.bool(forKey: enabledKey) }
         set { UserDefaults.standard.set(newValue, forKey: enabledKey) }
+    }
+
+    /// 冷启动自愈开关（默认关）：自身覆盖安装重启可能打断最后的恢复数据网指令，
+    /// 开启后冷启动检测到无 Wi-Fi 且无外网时自动拉起恢复数据网快捷指令。
+    static var startupRestoreEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: startupRestoreKey) }
+        set { UserDefaults.standard.set(newValue, forKey: startupRestoreKey) }
     }
 
     static var shortcutName: String {

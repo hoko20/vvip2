@@ -181,6 +181,25 @@ enum SLCellularRefreshCoordinator {
         }
     }
 
+    /// 冷启动自愈（默认关）：自身覆盖安装重启可能打断最后一次「恢复数据网」指令，
+    /// 导致手机停在关蜂窝状态。仅在「开关开 + 联动开 + 无 Wi-Fi + 实测无外网」时拉起恢复指令；
+    /// 每次进程启动最多检查一次，Wi-Fi 下零副作用。
+    private static var startupRestoreChecked = false
+
+    static func restoreInternetOnLaunchIfNeeded() {
+        guard !startupRestoreChecked else { return }
+        startupRestoreChecked = true
+        guard SLCellularRefreshSettings.startupRestoreEnabled,
+              SLCellularRefreshSettings.enabled,
+              SLLoopbackTunnel.isNoWiFi() else { return }
+        // 延后 0.5s 让常驻 WAN monitor 拿到有效路径，且不阻塞启动主线程。
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.5) {
+            guard !hasInternet() else { return }
+            LogStore.shared.info("纯流量联动：冷启动自愈，无 Wi-Fi 且无外网，拉起恢复数据网快捷指令")
+            restoreInternet()
+        }
+    }
+
     /// 外网阶段前置：若上一次停在「关蜂窝数据」状态，先恢复蜂窝并等 WAN 就绪再发门户请求。
     /// 有界轮询常驻 `wanMonitor.currentPath`，不在 pathUpdateHandler 里 cancel/resume，
     /// 超时直接放行交给证书层重试兜底，不会挂死。
