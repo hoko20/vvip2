@@ -16,6 +16,7 @@ struct AdvancedView: View {
     @State private var copiedTag: String?
     @State private var shortcutTestNote: String?
     @State private var networkNote = ""
+    @State private var keepAliveRunning = false
 
     var body: some View {
         ScrollView {
@@ -29,7 +30,14 @@ struct AdvancedView: View {
         .slPageBackground()
         .navigationTitle("连接")
         .navigationBarTitleDisplayMode(.inline)
-        .onAppear { refreshNetworkNote() }
+        .onAppear {
+            refreshNetworkNote()
+            keepAliveRunning = BackgroundTaskManager.isRunning
+        }
+        .onReceive(Timer.publish(every: 1, on: .main, in: .common).autoconnect()) { _ in
+            let running = BackgroundTaskManager.isRunning
+            if running != keepAliveRunning { keepAliveRunning = running }
+        }
     }
 
     // MARK: - 隧道
@@ -127,7 +135,10 @@ struct AdvancedView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Toggle("后台保活", isOn: $backgroundKeepAliveEnabled)
                         .font(.system(size: 12, weight: .medium))
-                    Text("默认开启。安装/续签切到快捷指令时继续在后台运行，无需手动回到软件；iOS 内存紧张时仍可能中断任务。")
+                    Text(keepAliveRunning ? "保活状态：运行中（静音音频 + 后台任务）" : "保活状态：待命（安装/续签启动时自动开启）")
+                        .font(.system(size: 10))
+                        .foregroundStyle(keepAliveRunning ? SLTheme.accent : .tertiary)
+                    Text("默认开启。安装/续签切到快捷指令时继续在后台运行，无需手动回到软件；此保活不会出现在系统多任务卡片里，可在日志中搜索 [KeepAlive] 确认。iOS 内存紧张时仍可能中断任务。")
                         .font(.system(size: 10))
                         .foregroundStyle(.tertiary)
                         .fixedSize(horizontal: false, vertical: true)

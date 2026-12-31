@@ -735,11 +735,11 @@ final class InstallPipeline: ObservableObject {
             }
 
             // 隧道阶段结束，恢复蜂窝数据供下一轮 Apple 门户请求使用（Wi-Fi / 未开联动时无副作用）
-            SLCellularRefreshCoordinator.restoreInternet()
+            SLCellularRefreshCoordinator.restoreInternet(afterTunnel: true)
             return record
         } catch {
             // 失败也可能停在「关蜂窝数据」状态，必须恢复外网，否则用户接下来连登录/刷新都做不了
-            SLCellularRefreshCoordinator.restoreInternet()
+            SLCellularRefreshCoordinator.restoreInternet(afterTunnel: true)
             // 复用暂存时出错，说明目录可能被改坏，丢掉以便下次重新解包
             if let previous, let root = Self.stagingRoot(for: previous.bundleIdentifier) {
                 try? FileManager.default.removeItem(at: root)

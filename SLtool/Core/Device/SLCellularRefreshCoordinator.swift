@@ -13,6 +13,26 @@ import UIKit
 /// 收到 `sltool://cellular-refresh-ready` 回调或有界超时后，轮询隧道是否真正就绪；
 /// 隧道阶段结束后再单独拉起「恢复数据网」指令恢复外网。不绕过本机回环隧道。
 enum SLCellularRefreshCoordinator {
+    /// 线程安全地持有等待期间的 UIBackgroundTaskIdentifier，供过期回调与正常结束两侧配对。
+    private final class BackgroundWaitToken {
+        private let lock = NSLock()
+        private var id: UIBackgroundTaskIdentifier = .invalid
+
+        func set(_ newID: UIBackgroundTaskIdentifier) {
+            lock.lock()
+            id = newID
+            lock.unlock()
+        }
+
+        func end() {
+            lock.lock()
+            let current = id
+            id = .invalid
+            lock.unlock()
+            if current != .invalid { UIApplication.shared.endBackgroundTask(current) }
+        }
+    }
+
     /// 等快捷指令回调的上限（关蜂窝数据 + 连 LocalDevVPN 通常 2~5 秒；
     /// 同时给 AppIntents 的 27 秒续签哨兵留足余量）。
     private static let shortcutTimeoutSeconds: Double = 12
@@ -104,6 +124,19 @@ enum SLCellularRefreshCoordinator {
             return false
         }
 
+        // 切到系统快捷指令后本 App 会进后台；即使静音保活被系统回收，
+        // 也用 UIBackgroundTask 撑住这段等待，并在配额到期时主动解挂 continuation，
+        // 避免 12 秒 Task.sleep 在挂起期间冻结、流水线永远停在「连接设备」。
+        let waitToken = BackgroundWaitToken()
+        let waitID = await MainActor.run {
+            UIApplication.shared.beginBackgroundTask(withName: "SLtool 纯流量联动等待") {
+                SLCellularRefreshCoordinator.clearPending(gen: gen)
+                waitToken.end()
+            }
+        }
+        waitToken.set(waitID)
+        defer { waitToken.end() }
+
         // 先安装 continuation 再异步 open，消除「回调早于等待注册」的竞态。
         let callbackArrived = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             lock.lock()
@@ -171,19 +204,23 @@ enum SLCellularRefreshCoordinator {
         restoreLock.unlock()
     }
 
-    static func restoreInternet() {
+    /// - Parameter afterTunnel: 隧道阶段结束后的恢复调用。前置自愈阶段可能刚拉过一次
+    ///   恢复指令并留下 8 秒冷却，若隧道结束恢复也吃这个冷却，手机会停在关蜂窝无外网状态；
+    ///   故隧道结束路径用 1.5 秒短防抖，前置路径仍用 8 秒防抖。
+    static func restoreInternet(afterTunnel: Bool = false) {
         guard SLCellularRefreshSettings.enabled, SLLoopbackTunnel.isNoWiFi() else { return }
         guard !hasInternet() else { return }
         let now = Date()
+        let cooldown: TimeInterval = afterTunnel ? 1.5 : restoreCooldown
         restoreLock.lock()
-        guard now.timeIntervalSince(lastRestoreAt) > restoreCooldown else {
+        guard now.timeIntervalSince(lastRestoreAt) > cooldown else {
             restoreLock.unlock()
             return
         }
         lastRestoreAt = now
         restoreLock.unlock()
         guard let url = SLCellularRefreshSettings.restoreShortcutURL() else { return }
-        LogStore.shared.info("纯流量联动：拉起恢复数据网快捷指令「\(SLCellularRefreshSettings.restoreShortcutName)」")
+        LogStore.shared.info("纯流量联动：拉起恢复数据网快捷指令「\(SLCellularRefreshSettings.restoreShortcutName)」（隧道后=\(afterTunnel)）")
         Task { @MainActor in
             guard UIApplication.shared.canOpenURL(url) else { return }
             UIApplication.shared.open(url, options: [:], completionHandler: nil)
@@ -230,6 +267,8 @@ enum SLCellularRefreshCoordinator {
             }
             try? await Task.sleep(nanoseconds: wanPollIntervalNanos)
         }
+        // 超时后清掉冷却，避免把前置自愈的节流遗留到隧道结束的恢复上。
+        clearRestoreCooldown()
         LogStore.shared.warn("纯流量联动：外网阶段等待 WAN 超时，交给证书层重试兜底")
     }
 

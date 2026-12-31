@@ -1,23 +1,70 @@
 import AVFoundation
+import UIKit
 
-/// 后台续签时播放 0 音量的循环音频，让 iOS 在后台不挂起当前进程。
+/// 后台续签保活：静音音频 + UIBackgroundTask 双保险。
 ///
-/// SideStore 的做法是 `AVAudioEngine` + 循环 schedule `Silence.m4a`；
-/// 这里改成循环 schedule 一段全 0 的 PCM buffer，省掉随包携带音频文件。
-/// SLtool 的 Info.plist 已声明 `UIBackgroundModes = audio`，无需额外配置。
+/// 0.6.521 的写法是 AVAudioEngine + 全 0 PCM + `mainMixerNode.outputVolume = 0.0`，
+/// 既没有 beginBackgroundTask，也把输出音量归零。iOS 26 上这会被系统判定为
+/// 「没有有效音频渲染」，快捷指令切走后进程照样被挂起：
+/// - 纯流量联动的 12 秒 continuation 计时冻结，回调不到就永远卡住；
+/// - AFC 上传 IPA 的同步 socket 被冻结，进度停在 87%（传输到设备）。
 ///
-/// 覆盖安装自身时进程必须活着：installd 需要宿主在前台或持有 audio session，
-/// 否则写到一半进程被挂起，安装失败。静音保活就是给这段窗口争取时间。
+/// 现改为 SideStore 同款思路的可靠版本：播放一段「内容为静音、音量非零」的
+/// WAV（运行时生成，不占包体积），并同时持有 UIBackgroundTaskIdentifier；
+/// 任一方先失效还有另一方兜底。Info.plist 已声明 `UIBackgroundModes = audio`。
 final class BackgroundTaskManager {
     static let shared = BackgroundTaskManager()
 
-    private let engine = AVAudioEngine()
-    private let player = AVAudioPlayerNode()
     private let queue = DispatchQueue(label: "SLtool.BackgroundTaskManager")
+    private var player: AVAudioPlayer?
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var running = false
     /// 引用计数：AppIntents 与安装流水线可能同时持有保活，
     /// 任一方先结束都不能把另一方的保活提前关掉。
     private var clients = 0
+
+    /// 1 秒 44.1kHz / 16bit / 单声道全 0 PCM 的 WAV。
+    /// 注意：音量保持 1.0，静音来自采样数据本身；不要把播放器音量设成 0，
+    /// 否则 iOS 会认为没有音频输出而收回后台 audio 保活。
+    private static func silenceWAVData() -> Data {
+        let sampleRate: UInt32 = 44_100
+        let channels: UInt16 = 1
+        let bitsPerSample: UInt16 = 16
+        let byteRate = sampleRate * UInt32(channels) * UInt32(bitsPerSample) / 8
+        let blockAlign = channels * (bitsPerSample / 8)
+        let dataSize = byteRate // 1 秒
+
+        var data = Data()
+        data.append(contentsOf: Array("RIFF".utf8))
+        data.append(contentsOf: u32(36 + dataSize))
+        data.append(contentsOf: Array("WAVE".utf8))
+        data.append(contentsOf: Array("fmt ".utf8))
+        data.append(contentsOf: u32(16))
+        data.append(contentsOf: u16(1)) // PCM
+        data.append(contentsOf: u16(channels))
+        data.append(contentsOf: u32(sampleRate))
+        data.append(contentsOf: u32(byteRate))
+        data.append(contentsOf: u16(blockAlign))
+        data.append(contentsOf: u16(bitsPerSample))
+        data.append(contentsOf: Array("data".utf8))
+        data.append(contentsOf: u32(dataSize))
+        data.append(contentsOf: [UInt8](repeating: 0, count: Int(dataSize)))
+        return data
+    }
+
+    private static func u16(_ value: UInt16) -> [UInt8] {
+        [UInt8(value & 0xFF), UInt8((value >> 8) & 0xFF)]
+    }
+
+    private static func u32(_ value: UInt32) -> [UInt8] {
+        [UInt8(value & 0xFF), UInt8((value >> 8) & 0xFF),
+         UInt8((value >> 16) & 0xFF), UInt8((value >> 24) & 0xFF)]
+    }
+
+    /// 当前是否正在保活（设置页状态显示用）。
+    static var isRunning: Bool {
+        shared.queue.sync { shared.running }
+    }
 
     /// 开后台保活。可重复调用，内部按引用计数配对。
     func start() {
@@ -29,26 +76,44 @@ final class BackgroundTaskManager {
                 try session.setCategory(.playback, options: [.mixWithOthers])
                 try session.setActive(true)
 
-                let format = engine.outputNode.outputFormat(forBus: 0)
-                guard format.sampleRate > 0,
-                      let buffer = AVAudioPCMBuffer(pcmFormat: format,
-                                                    frameCapacity: UInt32(format.sampleRate)) else {
-                    return
+                let audio = try AVAudioPlayer(data: Self.silenceWAVData())
+                audio.volume = 1.0
+                audio.numberOfLoops = -1
+                audio.prepareToPlay()
+                guard audio.play() else {
+                    throw NSError(domain: "SLtool.KeepAlive", code: -1,
+                                  userInfo: [NSLocalizedDescriptionKey: "静音音频无法开始播放"])
                 }
-                // 1 秒全 0 样本，循环播放；音量为 0，用户完全听不到
-                buffer.frameLength = UInt32(format.sampleRate)
-
-                engine.mainMixerNode.outputVolume = 0.0
-                engine.attach(player)
-                engine.connect(player, to: engine.mainMixerNode, format: format)
-                try engine.start()
-                player.scheduleBuffer(buffer, at: nil, options: [.loops])
-                player.play()
+                player = audio
                 running = true
+
+                backgroundTask = UIApplication.shared.beginBackgroundTask(
+                    withName: "SLtool 安装/续签保活"
+                ) { [weak self] in
+                    self?.handleBackgroundExpiration()
+                }
+                LogStore.shared.info("[KeepAlive] 已启动（静音音频 + 后台任务，clients=\(clients)）")
             } catch {
                 // 保活失败不能阻断续签：前台路径照常可用，只是失去后台窗口
-                NSLog("[KeepAlive] 启动失败：\(error.localizedDescription)")
+                LogStore.shared.warn("[KeepAlive] 启动失败：\(error.localizedDescription)")
             }
+        }
+    }
+
+    /// 系统后台任务配额耗尽时先结束旧标识，只要音频还在播就再申请一次。
+    private func handleBackgroundExpiration() {
+        queue.async {
+            if self.backgroundTask != .invalid {
+                UIApplication.shared.endBackgroundTask(self.backgroundTask)
+                self.backgroundTask = .invalid
+            }
+            guard self.running else { return }
+            self.backgroundTask = UIApplication.shared.beginBackgroundTask(
+                withName: "SLtool 安装/续签保活续期"
+            ) { [weak self] in
+                self?.handleBackgroundExpiration()
+            }
+            LogStore.shared.info("[KeepAlive] 后台任务配额到期，已续期")
         }
     }
 
@@ -57,11 +122,16 @@ final class BackgroundTaskManager {
         queue.sync {
             clients = max(0, clients - 1)
             guard running, clients == 0 else { return }
-            player.stop()
-            engine.stop()
+            player?.stop()
+            player = nil
+            if backgroundTask != .invalid {
+                UIApplication.shared.endBackgroundTask(backgroundTask)
+                backgroundTask = .invalid
+            }
             running = false
             try? AVAudioSession.sharedInstance().setActive(false,
                                                             options: .notifyOthersOnDeactivation)
+            LogStore.shared.info("[KeepAlive] 已停止")
         }
     }
 }
