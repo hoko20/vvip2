@@ -137,7 +137,7 @@ struct AdvancedView: View {
                         .font(.system(size: 12, weight: .medium))
                     Text(keepAliveRunning ? "保活状态：运行中（静音音频 + 后台任务）" : "保活状态：待命（安装/续签启动时自动开启）")
                         .font(.system(size: 10))
-                        .foregroundStyle(keepAliveRunning ? SLTheme.accent : .tertiary)
+                        .foregroundStyle(keepAliveRunning ? SLTheme.accent : Color.secondary)
                     Text("默认开启。安装/续签切到快捷指令时继续在后台运行，无需手动回到软件；此保活不会出现在系统多任务卡片里，可在日志中搜索 [KeepAlive] 确认。iOS 内存紧张时仍可能中断任务。")
                         .font(.system(size: 10))
                         .foregroundStyle(.tertiary)
