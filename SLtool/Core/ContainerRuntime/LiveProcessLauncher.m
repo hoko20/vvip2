@@ -367,23 +367,42 @@ typedef void (^SLLiveProcessCancelBlock)(NSUUID *identifier, NSError *error);
     }
     [fm createSymbolicLinkAtPath:linkPath withDestinationPath:bundlePath error:nil];
 
-    // 数据容器里的钥匙串组信息也补一份（老版本导入的应用没有）。
+    // 数据容器里的钥匙串组与独立 IDFV 信息也补一份（老版本导入的应用没有）。
+    // 多窗口的数据容器在 App Group 下，宿主设置页写的是 Documents/Data/Application/<uuid>，
+    // 因此每次启动都把这几项同步过去，保证经典/多窗口两种启动方式身份一致。
     [fm createDirectoryAtPath:containerPath withIntermediateDirectories:YES attributes:nil error:nil];
     NSString *containerInfoPath = [containerPath stringByAppendingPathComponent:@"LCContainerInfo.plist"];
-    if (![fm fileExistsAtPath:containerInfoPath]) {
+    NSMutableDictionary *containerInfo = [[NSDictionary dictionaryWithContentsOfFile:containerInfoPath] mutableCopy]
+        ?: [NSMutableDictionary dictionary];
+    if (![containerInfo[@"keychainGroupId"] isKindOfClass:NSNumber.class]) {
         NSInteger sum = 0;
         for (NSUInteger i = 0; i < dataUUID.length; i++) {
             sum = (sum + (NSInteger)[dataUUID characterAtIndex:i]) % 127;
         }
-        NSDictionary *containerInfo = @{
-            @"keychainGroupId": @(sum + 1),
-            @"name": guest.infoDictionary[@"CFBundleDisplayName"] ?: guest.bundleIdentifier ?: @"",
-            @"appIdentifier": guest.bundleIdentifier ?: @"",
-            @"isolateAppGroup": @NO,
-            @"spoofIdentifierForVendor": @NO,
-        };
-        [containerInfo writeToFile:containerInfoPath atomically:YES];
+        containerInfo[@"keychainGroupId"] = @(sum + 1);
     }
+    if (!containerInfo[@"name"]) {
+        containerInfo[@"name"] = guest.infoDictionary[@"CFBundleDisplayName"] ?: guest.bundleIdentifier ?: @"";
+    }
+    if (!containerInfo[@"appIdentifier"]) containerInfo[@"appIdentifier"] = guest.bundleIdentifier ?: @"";
+    if (!containerInfo[@"isolateAppGroup"]) containerInfo[@"isolateAppGroup"] = @NO;
+    if (!containerInfo[@"spoofIdentifierForVendor"]) containerInfo[@"spoofIdentifierForVendor"] = @NO;
+
+    NSString *hostInfoPath = [[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Data/Application"]
+                              stringByAppendingPathComponent:[NSString stringWithFormat:@"%@/LCContainerInfo.plist", dataUUID ?: @""]];
+    NSDictionary *hostInfo = [NSDictionary dictionaryWithContentsOfFile:hostInfoPath];
+    if ([hostInfo[@"keychainGroupId"] isKindOfClass:NSNumber.class]) {
+        containerInfo[@"keychainGroupId"] = hostInfo[@"keychainGroupId"];
+    }
+    if ([hostInfo[@"spoofIdentifierForVendor"] isKindOfClass:NSNumber.class]) {
+        containerInfo[@"spoofIdentifierForVendor"] = hostInfo[@"spoofIdentifierForVendor"];
+    }
+    if ([hostInfo[@"spoofedIdentifierForVendor"] isKindOfClass:NSString.class]) {
+        containerInfo[@"spoofedIdentifierForVendor"] = hostInfo[@"spoofedIdentifierForVendor"];
+    } else {
+        [containerInfo removeObjectForKey:@"spoofedIdentifierForVendor"];
+    }
+    [containerInfo writeToFile:containerInfoPath atomically:YES];
 
     NSMutableArray<NSData *> *bookmarks = [NSMutableArray array];
     NSArray<NSURL *> *urls = @[
