@@ -279,9 +279,10 @@ final class DeviceService: ObservableObject {
             )
         }
         let cellularLinked = SLCellularRefreshSettings.enabled && SLLoopbackTunnel.isCellularOnly()
+        let suffix = SLLoopbackTunnel.isNoWiFi() ? "；纯数据网不支持" : ""
         let hint = cellularLinked
             ? "已开启纯流量联动，若刚运行过快捷指令请稍候重试；也可到「设置 → 连接」核对快捷指令与隧道配置"
-            : "请连接 Wi-Fi 后重试，并确认本机回环 VPN（Clash Mi / Clash Meta 的 Loopback，或 LocalDevVPN）已连接、「覆盖隧道对端 IP」与隧道回环地址一致；纯数据网不支持"
+            : "请连接 Wi-Fi 后重试，并确认本机回环 VPN（Clash Mi / Clash Meta 的 Loopback，或 LocalDevVPN）已连接、「覆盖隧道对端 IP」与隧道回环地址一致" + suffix
         throw SLToolError.deviceUnavailable(
             "回环隧道对端 \(peer)（\(ports.map({ String($0) }).joined(separator: "/"))）不可达。\(hint)"
         )

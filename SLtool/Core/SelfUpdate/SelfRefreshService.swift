@@ -34,9 +34,12 @@ enum SelfRefreshService {
         return staged.record
     }
 
-    /// 重装自己时 installd 需要前台进程让位，否则会一直挂起
+    /// 重装自己时 installd 需要前台进程让位，否则会一直挂起。
+    /// 必须先彻底释放后台保活：静音音频 / UIBackgroundTask 会让系统保持进程运行态，
+    /// 进程无法真正 suspend，installd 与宿主互等，进度会停在 87%（「设备开始安装」之后）。
     @MainActor
     static func suspendToHomeScreen() {
+        BackgroundTaskManager.shared.forceStop()
         UIApplication.shared.perform(#selector(NSXPCConnection.suspend))
     }
 }

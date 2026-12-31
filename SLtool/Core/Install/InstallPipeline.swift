@@ -728,6 +728,9 @@ final class InstallPipeline: ObservableObject {
                 // 把进程冻住，AFC 上传中断 → installd 报 -22410。改为上传完成回调里让位。
                 SelfRefreshService.stage(record)
                 try await DeviceService.shared.install(ipaData: data, bundleID: bundleID) {
+                    // 同步停掉全部保活（音频会话 + 后台任务），再让出前台。
+                    // 否则进程仍被系统视为后台运行态，installd 等不到挂起，卡在 87%。
+                    BackgroundTaskManager.shared.forceStop()
                     Task { @MainActor in SelfRefreshService.suspendToHomeScreen() }
                 }
             } else {

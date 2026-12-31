@@ -122,16 +122,32 @@ final class BackgroundTaskManager {
         queue.sync {
             clients = max(0, clients - 1)
             guard running, clients == 0 else { return }
-            player?.stop()
-            player = nil
-            if backgroundTask != .invalid {
-                UIApplication.shared.endBackgroundTask(backgroundTask)
-                backgroundTask = .invalid
-            }
-            running = false
-            try? AVAudioSession.sharedInstance().setActive(false,
-                                                            options: .notifyOthersOnDeactivation)
-            LogStore.shared.info("[KeepAlive] 已停止")
+            stopLocked()
         }
+    }
+
+    /// 自身覆盖安装让出前台前必须彻底释放保活（清零引用计数）。
+    /// installd 需要宿主进程真正挂起；只要还有音频会话或 UIBackgroundTask，
+    /// 系统就不会 suspend 进程，安装事务会一直停在「设备开始安装」、进度卡在 87%。
+    /// 调用后流水线 defer 里的 stop() 会因 clients 已归零而安全空转。
+    func forceStop() {
+        queue.sync {
+            clients = 0
+            guard running else { return }
+            stopLocked()
+        }
+    }
+
+    private func stopLocked() {
+        player?.stop()
+        player = nil
+        if backgroundTask != .invalid {
+            UIApplication.shared.endBackgroundTask(backgroundTask)
+            backgroundTask = .invalid
+        }
+        running = false
+        try? AVAudioSession.sharedInstance().setActive(false,
+                                                        options: .notifyOthersOnDeactivation)
+        LogStore.shared.info("[KeepAlive] 已停止")
     }
 }
