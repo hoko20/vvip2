@@ -19,6 +19,12 @@ void NSFMGuestExtensionHooksInit(NSString *parentContainerPath);
 void NSURLSCGuestHooksInit(void);
 void initDead10ccFix(void);
 void IDFVHookInit(NSUUID* uuid);
+void SLDeviceEnvSpoofInit(NSString *machine,
+                          NSString *deviceName,
+                          NSString *systemVersion,
+                          NSString *languageCode,
+                          NSString *regionCode,
+                          NSString *timeZoneName);
 void NSExtensionGuestHooksInit(NSURL *appURL, NSURL *containerURL);
 void GuestExtensionHooksInit(void);
 

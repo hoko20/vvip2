@@ -28,6 +28,14 @@ struct ContainerAppSettingsView: View {
     @State private var language: String?
     /// 方向锁定：0 = 跟随应用，1 = 横屏，2 = 竖屏
     @State private var orientationLock = 0
+    /// 每应用独立环境（默认全部跟随真实系统）
+    @State private var spoofIDFV = false
+    @State private var idfvValue: String?
+    @State private var deviceMachine = ""
+    @State private var deviceName = ""
+    @State private var systemVersion = ""
+    @State private var regionCode: String?
+    @State private var timeZoneName: String?
     /// 隐私
     @State private var locked = false
     @State private var hidden = false
@@ -42,6 +50,12 @@ struct ContainerAppSettingsView: View {
     }
 
     private struct LanguageOption: Identifiable {
+        let code: String
+        let name: String
+        var id: String { code }
+    }
+
+    private struct CodeOption: Identifiable {
         let code: String
         let name: String
         var id: String { code }
@@ -70,6 +84,31 @@ struct ContainerAppSettingsView: View {
         LanguageOption(code: "th", name: "ไทย"),
         LanguageOption(code: "vi", name: "Tiếng Việt"),
         LanguageOption(code: "it", name: "Italiano")
+    ]
+
+    private static let regions: [CodeOption] = [
+        CodeOption(code: "CN", name: "中国大陆 (CN)"),
+        CodeOption(code: "US", name: "美国 (US)"),
+        CodeOption(code: "HK", name: "中国香港 (HK)"),
+        CodeOption(code: "TW", name: "中国台湾 (TW)"),
+        CodeOption(code: "JP", name: "日本 (JP)"),
+        CodeOption(code: "SG", name: "新加坡 (SG)"),
+        CodeOption(code: "GB", name: "英国 (GB)"),
+        CodeOption(code: "DE", name: "德国 (DE)"),
+        CodeOption(code: "FR", name: "法国 (FR)"),
+        CodeOption(code: "AU", name: "澳大利亚 (AU)")
+    ]
+
+    private static let timeZones: [CodeOption] = [
+        CodeOption(code: "Asia/Shanghai", name: "Asia/Shanghai (UTC+8)"),
+        CodeOption(code: "Asia/Hong_Kong", name: "Asia/Hong_Kong (UTC+8)"),
+        CodeOption(code: "Asia/Tokyo", name: "Asia/Tokyo (UTC+9)"),
+        CodeOption(code: "Asia/Singapore", name: "Asia/Singapore (UTC+8)"),
+        CodeOption(code: "America/New_York", name: "America/New_York"),
+        CodeOption(code: "America/Los_Angeles", name: "America/Los_Angeles"),
+        CodeOption(code: "Europe/London", name: "Europe/London"),
+        CodeOption(code: "Europe/Berlin", name: "Europe/Berlin"),
+        CodeOption(code: "UTC", name: "UTC")
     ]
 
     private enum DestructiveAction: String, Identifiable {
@@ -366,6 +405,103 @@ struct ContainerAppSettingsView: View {
                         }
                     }
 
+                } header: {
+                    Text("兼容性")
+                } footer: {
+                    Text("这些开关都写在应用自己的容器配置文件里，修改后下次启动生效。")
+                }
+
+                Section {
+                    Toggle(isOn: Binding(get: { spoofIDFV },
+                                         set: { value in
+                        if AppTweakStore.setSpoofedIDFV(value, for: app) {
+                            spoofIDFV = value
+                            idfvValue = AppTweakStore.spoofedIDFV(for: app)
+                            toast = value ? "已开启独立 IDFV，下次启动生效" : "已关闭独立 IDFV"
+                        } else {
+                            error = "无法写入这个应用的数据容器配置"
+                        }
+                    })) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("独立 IDFV")
+                                .font(.system(size: 14, weight: .medium))
+                            Text("给这个容器生成固定的设备供应商标识，避免同一设备上多个副本共用系统 IDFV。默认关闭。")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .tint(SLTheme.accent)
+
+                    if let idfvValue {
+                        HStack(spacing: 8) {
+                            Text("当前 IDFV")
+                                .font(.system(size: 13))
+                            Spacer(minLength: 4)
+                            Text(idfvValue)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .textSelection(.enabled)
+                            Button("重置") {
+                                if let newValue = AppTweakStore.regenerateIDFV(for: app) {
+                                    self.idfvValue = newValue
+                                    spoofIDFV = true
+                                    toast = "已生成新的 IDFV，下次启动生效"
+                                } else {
+                                    error = "无法写入这个应用的数据容器配置"
+                                }
+                            }
+                            .font(.system(size: 13))
+                        }
+                    }
+
+                    HStack {
+                        Text("机型型号")
+                            .font(.system(size: 14))
+                        Spacer(minLength: 8)
+                        TextField("跟随真实，如 iPhone16,2", text: $deviceMachine)
+                            .multilineTextAlignment(.trailing)
+                            .font(.system(size: 13))
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .onChange(of: deviceMachine) { _, value in
+                                if !AppTweakStore.setDeviceMachine(value, for: app) {
+                                    error = "无法写入这个应用的 LCAppInfo.plist"
+                                }
+                            }
+                    }
+
+                    HStack {
+                        Text("设备名称")
+                            .font(.system(size: 14))
+                        Spacer(minLength: 8)
+                        TextField("跟随真实", text: $deviceName)
+                            .multilineTextAlignment(.trailing)
+                            .font(.system(size: 13))
+                            .autocorrectionDisabled()
+                            .onChange(of: deviceName) { _, value in
+                                if !AppTweakStore.setDeviceName(value, for: app) {
+                                    error = "无法写入这个应用的 LCAppInfo.plist"
+                                }
+                            }
+                    }
+
+                    HStack {
+                        Text("系统版本")
+                            .font(.system(size: 14))
+                        Spacer(minLength: 8)
+                        TextField("跟随真实，如 18.3", text: $systemVersion)
+                            .multilineTextAlignment(.trailing)
+                            .font(.system(size: 13))
+                            .autocorrectionDisabled()
+                            .onChange(of: systemVersion) { _, value in
+                                if !AppTweakStore.setDeviceSystemVersion(value, for: app) {
+                                    error = "无法写入这个应用的 LCAppInfo.plist"
+                                }
+                            }
+                    }
+
                     Picker(selection: Binding(get: { language },
                                               set: { value in
                         if AppTweakStore.setSelectedLanguage(value, for: app) {
@@ -380,19 +516,66 @@ struct ContainerAppSettingsView: View {
                             Text(item.name).tag(item.code as String?)
                         }
                     } label: {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("应用语言")
-                                .font(.system(size: 14, weight: .medium))
-                            Text("只对当前应用生效，下次启动时应用；不影响系统语言。")
-                                .font(.system(size: 11))
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
+                        Text("应用语言")
+                            .font(.system(size: 14))
+                    }
+
+                    Picker(selection: Binding(get: { regionCode },
+                                              set: { value in
+                        if AppTweakStore.setRegionCode(value ?? "", for: app) {
+                            regionCode = value
+                            toast = value == nil ? "已恢复跟随系统地区" : "下次启动使用所选地区"
+                        } else {
+                            error = "无法写入这个应用的 LCAppInfo.plist"
                         }
+                    })) {
+                        Text("跟随系统").tag(nil as String?)
+                        ForEach(Self.regions) { item in
+                            Text(item.name).tag(item.code as String?)
+                        }
+                    } label: {
+                        Text("地区")
+                            .font(.system(size: 14))
+                    }
+
+                    Picker(selection: Binding(get: { timeZoneName },
+                                              set: { value in
+                        if AppTweakStore.setTimeZoneName(value ?? "", for: app) {
+                            timeZoneName = value
+                            toast = value == nil ? "已恢复跟随系统时区" : "下次启动使用所选时区"
+                        } else {
+                            error = "无法写入这个应用的 LCAppInfo.plist"
+                        }
+                    })) {
+                        Text("跟随系统").tag(nil as String?)
+                        ForEach(Self.timeZones) { item in
+                            Text(item.name).tag(item.code as String?)
+                        }
+                    } label: {
+                        Text("时区")
+                            .font(.system(size: 14))
+                    }
+
+                    HStack(spacing: 8) {
+                        Text("钥匙串组")
+                            .font(.system(size: 14))
+                        Spacer(minLength: 4)
+                        Text(keychainGroupText)
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                        Button("重置") {
+                            if let group = AppTweakStore.regenerateKeychainGroupId(for: app) {
+                                toast = "已切换到 group \(group)，需重新登录"
+                            } else {
+                                error = "没有可用的钥匙串组号（1~127 已全部分配）"
+                            }
+                        }
+                        .font(.system(size: 13))
                     }
                 } header: {
-                    Text("兼容性")
+                    Text("独立环境")
                 } footer: {
-                    Text("这些开关都写在应用自己的容器配置文件里，修改后下次启动生效。")
+                    Text("以上设置只对当前应用生效，下次启动生效。仅改变应用读到的本机设备与地区信息，不会改变出口 IP、DeviceCheck/App Attest 或服务端风控结果；重置钥匙串组会使该应用原有登录态失效。")
                 }
 
                 Section {
@@ -545,6 +728,15 @@ struct ContainerAppSettingsView: View {
                 language = AppTweakStore.selectedLanguage(for: app)
                 orientationLock = AppTweakStore.orientationLock(for: app)
                 hideTrace = AppTweakStore.hidesContainerTrace(for: app)
+                idfvValue = AppTweakStore.spoofedIDFV(for: app)
+                spoofIDFV = idfvValue != nil
+                deviceMachine = AppTweakStore.deviceMachine(for: app)
+                deviceName = AppTweakStore.deviceName(for: app)
+                systemVersion = AppTweakStore.deviceSystemVersion(for: app)
+                let region = AppTweakStore.regionCode(for: app)
+                regionCode = region.isEmpty ? nil : region
+                let tz = AppTweakStore.timeZoneName(for: app)
+                timeZoneName = tz.isEmpty ? nil : tz
                 let current = manager.apps.first(where: { $0.id == app.id })
                 locked = current?.locked == true
                 hidden = current?.hidden == true

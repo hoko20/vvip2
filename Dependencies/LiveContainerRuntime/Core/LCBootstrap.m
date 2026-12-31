@@ -805,6 +805,16 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
             }
         }
     }
+
+    // 每应用独立环境：机型 / 设备名 / 系统版本 / 语言 / 地区 / 时区。
+    // 未填写时全部传 nil，hook 装了也走原实现，默认行为与旧版一致。
+    NSString *slMachine = [guestAppInfo[@"SLDeviceMachine"] isKindOfClass:NSString.class] ? guestAppInfo[@"SLDeviceMachine"] : nil;
+    NSString *slDeviceName = [guestAppInfo[@"SLDeviceName"] isKindOfClass:NSString.class] ? guestAppInfo[@"SLDeviceName"] : nil;
+    NSString *slSystemVersion = [guestAppInfo[@"SLDeviceSystemVersion"] isKindOfClass:NSString.class] ? guestAppInfo[@"SLDeviceSystemVersion"] : nil;
+    NSString *slLanguage = [guestAppInfo[@"LCSelectedLanguage"] isKindOfClass:NSString.class] ? guestAppInfo[@"LCSelectedLanguage"] : nil;
+    NSString *slRegion = [guestAppInfo[@"SLRegionCode"] isKindOfClass:NSString.class] ? guestAppInfo[@"SLRegionCode"] : nil;
+    NSString *slTimeZone = [guestAppInfo[@"SLTimeZoneName"] isKindOfClass:NSString.class] ? guestAppInfo[@"SLTimeZoneName"] : nil;
+    SLDeviceEnvSpoofInit(slMachine, slDeviceName, slSystemVersion, slLanguage, slRegion, slTimeZone);
     
     bool is32bit = [guestAppInfo[@"is32bit"] boolValue];
     if(is32bit) {

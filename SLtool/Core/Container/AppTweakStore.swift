@@ -361,6 +361,155 @@ enum AppTweakStore {
         return value
     }
 
+    // MARK: - 每应用独立环境
+
+    private static func containerInfoURL(for app: ContainerApp) -> URL? {
+        guard let uuid = app.dataUUID, !uuid.isEmpty else { return nil }
+        return AppPaths.documents
+            .appendingPathComponent("Data/Application", isDirectory: true)
+            .appendingPathComponent(uuid, isDirectory: true)
+            .appendingPathComponent("LCContainerInfo.plist")
+    }
+
+    private static func readContainerInfo(for app: ContainerApp) -> [String: Any] {
+        guard let url = containerInfoURL(for: app),
+              let dict = NSDictionary(contentsOf: url) as? [String: Any] else { return [:] }
+        return dict
+    }
+
+    @discardableResult
+    private static func updateContainerInfo(for app: ContainerApp,
+                                            _ body: (inout [String: Any]) -> Void) -> Bool {
+        guard let url = containerInfoURL(for: app) else { return false }
+        let dir = url.deletingLastPathComponent()
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            var dict = (NSDictionary(contentsOf: url) as? [String: Any]) ?? [:]
+            body(&dict)
+            let data = try PropertyListSerialization.data(fromPropertyList: dict,
+                                                          format: .binary,
+                                                          options: 0)
+            try data.write(to: url, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// 独立 IDFV。nil = 跟随真实系统（同 team ID 下多个副本会共享同一个 IDFV）。
+    static func spoofedIDFV(for app: ContainerApp) -> String? {
+        let dict = readContainerInfo(for: app)
+        guard dict["spoofIdentifierForVendor"] as? Bool == true,
+              let value = dict["spoofedIdentifierForVendor"] as? String,
+              !value.isEmpty else { return nil }
+        return value
+    }
+
+    @discardableResult
+    static func setSpoofedIDFV(_ enabled: Bool, for app: ContainerApp) -> Bool {
+        let ok = updateContainerInfo(for: app) { dict in
+            if enabled {
+                let existing = dict["spoofedIdentifierForVendor"] as? String
+                let uuid = existing.flatMap { UUID(uuidString: $0) } ?? UUID()
+                dict["spoofIdentifierForVendor"] = true
+                dict["spoofedIdentifierForVendor"] = uuid.uuidString
+            } else {
+                dict["spoofIdentifierForVendor"] = false
+                dict.removeValue(forKey: "spoofedIdentifierForVendor")
+            }
+        }
+        if ok { LogStore.shared.info("\(app.name) 独立 IDFV：\(enabled ? "开" : "关")") }
+        return ok
+    }
+
+    /// 给这个容器换一个新的固定 IDFV，返回新值；失败返回 nil。
+    @discardableResult
+    static func regenerateIDFV(for app: ContainerApp) -> String? {
+        let uuid = UUID().uuidString
+        let ok = updateContainerInfo(for: app) { dict in
+            dict["spoofIdentifierForVendor"] = true
+            dict["spoofedIdentifierForVendor"] = uuid
+        }
+        guard ok else { return nil }
+        LogStore.shared.info("\(app.name) 重置独立 IDFV")
+        return uuid
+    }
+
+    /// 重新分配一个当前未被其它容器占用的钥匙串组号（1...127）。
+    /// 注意：换组后旧组里的登录态不会自动迁移，需要在应用里重新登录。
+    @discardableResult
+    static func regenerateKeychainGroupId(for app: ContainerApp) -> Int? {
+        let root = AppPaths.documents.appendingPathComponent("Data/Application", isDirectory: true)
+        var used = Set<Int>()
+        if let entries = try? FileManager.default.contentsOfDirectory(at: root,
+                                                                     includingPropertiesForKeys: nil) {
+            for entry in entries {
+                guard let dict = NSDictionary(contentsOf: entry.appendingPathComponent("LCContainerInfo.plist")) as? [String: Any],
+                      let group = dict["keychainGroupId"] as? Int else { continue }
+                used.insert(group)
+            }
+        }
+        let candidates = (1...127).filter { !used.contains($0) }
+        guard let next = candidates.randomElement() else { return nil }
+        guard updateContainerInfo(for: app, { $0["keychainGroupId"] = next }) else { return nil }
+        LogStore.shared.info("\(app.name) 钥匙串组重置为 \(next)")
+        return next
+    }
+
+    /// 设备/地区字符串配置，空串 = 跟随真实系统。值写在 LCAppInfo.plist，guest 启动时读取。
+    private static func envText(for key: String, in app: ContainerApp) -> String {
+        guard let value = readAppInfo(for: app)[key] as? String else { return "" }
+        return value.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    @discardableResult
+    private static func setEnvText(_ text: String,
+                                   key: String,
+                                   label: String,
+                                   for app: ContainerApp) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ok = updateAppInfo(for: app) { info in
+            if trimmed.isEmpty {
+                info.removeValue(forKey: key)
+            } else {
+                info[key] = trimmed
+            }
+        }
+        if ok { LogStore.shared.info("\(app.name) \(label)：\(trimmed.isEmpty ? "跟随真实" : trimmed)") }
+        return ok
+    }
+
+    static func deviceMachine(for app: ContainerApp) -> String { envText(for: "SLDeviceMachine", in: app) }
+    static func deviceName(for app: ContainerApp) -> String { envText(for: "SLDeviceName", in: app) }
+    static func deviceSystemVersion(for app: ContainerApp) -> String { envText(for: "SLDeviceSystemVersion", in: app) }
+    static func regionCode(for app: ContainerApp) -> String { envText(for: "SLRegionCode", in: app) }
+    static func timeZoneName(for app: ContainerApp) -> String { envText(for: "SLTimeZoneName", in: app) }
+
+    @discardableResult
+    static func setDeviceMachine(_ text: String, for app: ContainerApp) -> Bool {
+        setEnvText(text, key: "SLDeviceMachine", label: "机型型号", for: app)
+    }
+
+    @discardableResult
+    static func setDeviceName(_ text: String, for app: ContainerApp) -> Bool {
+        setEnvText(text, key: "SLDeviceName", label: "设备名称", for: app)
+    }
+
+    @discardableResult
+    static func setDeviceSystemVersion(_ text: String, for app: ContainerApp) -> Bool {
+        setEnvText(text, key: "SLDeviceSystemVersion", label: "系统版本", for: app)
+    }
+
+    @discardableResult
+    static func setRegionCode(_ text: String, for app: ContainerApp) -> Bool {
+        setEnvText(text, key: "SLRegionCode", label: "地区", for: app)
+    }
+
+    @discardableResult
+    static func setTimeZoneName(_ text: String, for app: ContainerApp) -> Bool {
+        setEnvText(text, key: "SLTimeZoneName", label: "时区", for: app)
+    }
+
     /// 这个 App 已勾选的模块标识集合（相对 Tweaks 的路径）。
     ///
     /// 链接按全局 Tweaks 的目录结构镜像存放（`游戏/FLEX.dylib` → `ByApp/<app>/游戏/FLEX.dylib`），
