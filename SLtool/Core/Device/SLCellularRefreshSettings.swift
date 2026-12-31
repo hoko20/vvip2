@@ -11,6 +11,7 @@ enum SLCellularRefreshSettings {
     static let shortcutNameKey = "sl.cellularRefresh.shortcutName"
     static let restoreShortcutNameKey = "sl.cellularRefresh.restoreShortcutName"
     static let startupRestoreKey = "sl.cellularRefresh.startupRestore"
+    static let backgroundKeepAliveKey = "sl.backgroundKeepAlive.enabled"
 
     static let defaultShortcutName = "SL流量续签"
     static let defaultRestoreShortcutName = "SL恢复数据网"
@@ -29,6 +30,17 @@ enum SLCellularRefreshSettings {
     static var startupRestoreEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: startupRestoreKey) }
         set { UserDefaults.standard.set(newValue, forKey: startupRestoreKey) }
+    }
+
+    /// 后台保活开关（默认开）：安装/续签切到后台时播放静音音频吊住进程，
+    /// 等快捷指令与回调完成，无需手动回到 App。
+    static var backgroundKeepAliveEnabled: Bool {
+        get {
+            let ud = UserDefaults.standard
+            guard ud.object(forKey: backgroundKeepAliveKey) != nil else { return true }
+            return ud.bool(forKey: backgroundKeepAliveKey)
+        }
+        set { UserDefaults.standard.set(newValue, forKey: backgroundKeepAliveKey) }
     }
 
     static var shortcutName: String {

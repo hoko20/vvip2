@@ -15,10 +15,14 @@ final class BackgroundTaskManager {
     private let player = AVAudioPlayerNode()
     private let queue = DispatchQueue(label: "SLtool.BackgroundTaskManager")
     private var running = false
+    /// 引用计数：AppIntents 与安装流水线可能同时持有保活，
+    /// 任一方先结束都不能把另一方的保活提前关掉。
+    private var clients = 0
 
-    /// 开后台保活。重复调用无副作用。
+    /// 开后台保活。可重复调用，内部按引用计数配对。
     func start() {
         queue.sync {
+            clients += 1
             guard !running else { return }
             do {
                 let session = AVAudioSession.sharedInstance()
@@ -48,10 +52,11 @@ final class BackgroundTaskManager {
         }
     }
 
-    /// 关后台保活，重复调用无副作用。
+    /// 关后台保活，引用计数归零才真正停止。
     func stop() {
         queue.sync {
-            guard running else { return }
+            clients = max(0, clients - 1)
+            guard running, clients == 0 else { return }
             player.stop()
             engine.stop()
             running = false

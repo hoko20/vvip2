@@ -379,7 +379,12 @@ final class InstallPipeline: ObservableObject {
         completed = []
         errorText = nil
         warningText = nil
+        // 后台保活（默认开）：纯流量联动拉起快捷指令时 App 会退到后台，
+        // 静音音频吊住进程等待外网恢复与隧道回调，无需手动回到软件继续。
+        let keepAlive = SLCellularRefreshSettings.backgroundKeepAliveEnabled
+        if keepAlive { BackgroundTaskManager.shared.start() }
         defer {
+            if keepAlive { BackgroundTaskManager.shared.stop() }
             running = false
             step = nil
         }

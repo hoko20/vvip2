@@ -10,6 +10,7 @@ struct AdvancedView: View {
 
     @AppStorage("sl.cellularRefresh.enabled") private var cellularEnabled = false
     @AppStorage("sl.cellularRefresh.startupRestore") private var startupRestoreEnabled = false
+    @AppStorage("sl.backgroundKeepAlive.enabled") private var backgroundKeepAliveEnabled = true
     @AppStorage("sl.cellularRefresh.shortcutName") private var cellularShortcutName = SLCellularRefreshSettings.defaultShortcutName
     @AppStorage("sl.cellularRefresh.restoreShortcutName") private var restoreShortcutName = SLCellularRefreshSettings.defaultRestoreShortcutName
     @State private var copiedTag: String?
@@ -118,6 +119,15 @@ struct AdvancedView: View {
                         .font(.system(size: 12, weight: .medium))
                         .disabled(!cellularEnabled)
                     Text("默认关闭。自身续签重启后若停在关蜂窝状态，开启后冷启动检测到无 Wi-Fi 且无外网时自动运行「恢复数据网」指令；Wi-Fi 下不触发。需先开启上方联动。")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle("后台保活", isOn: $backgroundKeepAliveEnabled)
+                        .font(.system(size: 12, weight: .medium))
+                    Text("默认开启。安装/续签切到快捷指令时继续在后台运行，无需手动回到软件；iOS 内存紧张时仍可能中断任务。")
                         .font(.system(size: 10))
                         .foregroundStyle(.tertiary)
                         .fixedSize(horizontal: false, vertical: true)
