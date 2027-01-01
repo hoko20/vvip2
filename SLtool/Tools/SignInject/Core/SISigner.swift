@@ -540,13 +540,56 @@ final class SISigner: ObservableObject {
               !dict.isEmpty else {
             return (nil, "提示：自定义 Entitlements 文件无法读取或为空，已跳过")
         }
-        // plist 的值类型（String / NSNumber / Array / Dictionary / Data / Date）都满足 Sendable，
-        // 这里逐个校验，取不出的键直接跳过，避免把非法对象传给签名器。
-        let sendable = dict.compactMapValues { $0 as? any Sendable }
+        // Swift 不允许 `as? any Sendable`（marker protocol 不能条件转换），
+        // 这里按 plist 的值类型显式递归转换，遇到不支持的类型直接跳过该键。
+        var sendable: [String: any Sendable] = [:]
+        for (key, value) in dict {
+            if let converted = sendableEntitlementValue(value) {
+                sendable[key] = converted
+            }
+        }
         guard !sendable.isEmpty else {
             return (nil, "提示：自定义 Entitlements 含不支持的值类型，已跳过")
         }
         return (sendable, "读取自定义 Entitlements \(sendable.count) 项（\(project.customEntitlementsName ?? url.lastPathComponent)）")
+    }
+
+    /// 把 PropertyListSerialization 解出的值转成 Sendable（String / Data / Date / Bool / Int / Double / Array / Dictionary）。
+    private static func sendableEntitlementValue(_ value: Any) -> (any Sendable)? {
+        switch value {
+        case let v as String:
+            return v
+        case let v as Data:
+            return v
+        case let v as Date:
+            return v
+        case let n as NSNumber:
+            let type = String(cString: n.objCType)
+            if type == "c" || type == "B" {
+                return n.boolValue
+            }
+            if type == "f" || type == "d" {
+                return n.doubleValue
+            }
+            return Int(n.int64Value)
+        case let arr as [Any]:
+            var out: [any Sendable] = []
+            out.reserveCapacity(arr.count)
+            for item in arr {
+                guard let converted = sendableEntitlementValue(item) else { return nil }
+                out.append(converted)
+            }
+            return out
+        case let sub as [String: Any]:
+            var out: [String: any Sendable] = [:]
+            for (key, item) in sub {
+                guard let converted = sendableEntitlementValue(item) else { return nil }
+                out[key] = converted
+            }
+            return out
+        default:
+            return nil
+        }
     }
 
     /// 不嵌入描述文件：删除主 App 与 PlugIns 下各 appex 的 embedded.mobileprovision。
