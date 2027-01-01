@@ -104,11 +104,11 @@ public enum SignerError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .unknown(let cause):                               return cause ?? "An unknown error occurred during signing."
-        case .invalidApp(let cause):                            return "The app is invalid: \(cause)"
-        case .missingAppBundle(let path):                       return "The provided path does not contain an app bundle: \(path)"
-        case .missingInfoPlist(let path):                       return "The provided app is missing its Info.plist: \(path)"
-        case .missingProvisioningProfile(let bundleIdentifier): return "Could not find matching provisioning profile for bundle identifier '\(bundleIdentifier)'."
+        case .unknown(let cause):                               return cause ?? "签名过程中发生未知错误。"
+        case .invalidApp(let cause):                            return "应用包校验未通过：\(cause)"
+        case .missingAppBundle(let path):                       return "该路径不是有效的应用包（.app）：\(path)"
+        case .missingInfoPlist(let path):                       return "应用包缺少 Info.plist：\(path)"
+        case .missingProvisioningProfile(let bundleIdentifier): return "找不到匹配包名「\(bundleIdentifier)」的描述文件。请导入覆盖该包名的描述文件或通配描述文件，或在「项目配置」开启「移除所有扩展（PlugIns）」。"
         }
     }
 }
@@ -122,11 +122,11 @@ public enum CertificateError: Error, LocalizedError, Sendable {
 
     public var errorDescription: String? {
         switch self {
-        case .csrGenerationFailed(let cause):  return "CSR generation failed: \(cause)"
-        case .pkcs12ImportFailed(let cause):   return "PKCS#12 import failed: \(cause)"
-        case .pkcs12ExportFailed(let cause):   return "PKCS#12 export failed: \(cause)"
-        case .decryptionFailed(let cause):     return "Decryption failed: \(cause ?? "Incorrect password")"
-        case .invalidData(let cause):          return "Invalid certificate data: \(cause)"
+        case .csrGenerationFailed(let cause):  return "生成证书请求（CSR）失败：\(cause)"
+        case .pkcs12ImportFailed(let cause):   return "导入 .p12 证书失败：\(cause)"
+        case .pkcs12ExportFailed(let cause):   return "导出证书失败：\(cause)"
+        case .decryptionFailed(let cause):     return "证书解密失败：\(cause ?? "密码不对")"
+        case .invalidData(let cause):          return "证书数据无效：\(cause)"
         }
     }
 }

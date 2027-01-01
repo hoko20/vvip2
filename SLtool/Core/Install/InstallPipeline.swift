@@ -788,6 +788,14 @@ final class InstallPipeline: ObservableObject {
             return "系统安装服务拒绝覆盖安装（-22410）。通常是 SLtool 自身续签时未能让出前台或描述文件失效；"
                 + "请保持 App 在前台、确认 LocalDevVPN 已连接后点「重试」。仍失败可到「设置 → 容器签名证书」重签自身。"
         }
+        // 描述文件 App ID 与 Bundle ID 不匹配（SideSign 的 invalidApp）。
+        // 正常路径下扩展复用宿主描述文件已放行；只有主 App 自身不匹配才会走到这里。
+        // 兜住旧版英文文案，统一给中文可操作提示。
+        if raw.contains("has application-identifier") || raw.contains("Use a profile whose App ID matches") {
+            return "描述文件与包名不匹配：当前描述文件覆盖不了这个应用的 Bundle ID。"
+                + "请导入覆盖该包名的描述文件或通配描述文件；带扩展（PlugIns）的应用可在安装弹窗选「移除扩展安装」，或在「项目配置」开启「移除所有扩展（PlugIns）」后再签。"
+                + "\n详情：\(raw)"
+        }
         return raw
     }
 

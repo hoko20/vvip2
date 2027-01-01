@@ -86,7 +86,7 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
         guard let appBundle = AppBundle(fileURL: appURL) else {
             debugLog("[SideSign] AppBundleSigner.signApp error: Failed to parse AppBundle")
             verboseLog("[SideSign] Path: \(appURL.path)")
-            throw SignerError.invalidApp(cause: "Failed to parse AppBundle at \(appURL.path)")
+            throw SignerError.invalidApp(cause: "无法解析应用包：\(appURL.path)")
         }
 
         debugLog("[SideSign] AppBundleSigner.signApp started")
@@ -141,7 +141,7 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
                             guard let separator = group.firstIndex(of: ".") else {
                                 debugLog("[SideSign] The keychain access group does not contain a Team ID prefix")
                                 verboseLog("[SideSign] Group: '\(group)'")
-                                throw SignerError.invalidApp(cause: "The keychain access group '\(group)' does not contain a Team ID prefix.")
+                                throw SignerError.invalidApp(cause: "钥匙串访问组「\(group)」缺少 Team ID 前缀。")
                             }
                             return matchedProfile.teamIdentifier + group[separator...]
                         }
@@ -187,7 +187,7 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
                         verboseLog("[SideSign] WARNING: Bundle '\(app.bundleIdentifier)' has no matching profile; using main profile '\(matchedProfile.name)' with its entitlements unchanged (application-identifier='\(trimmed)').")
                         return trimmed
                     }
-                    throw SignerError.invalidApp(cause: "Provisioning profile '\(matchedProfile.name)' has application-identifier '\(trimmed)', but the app requires '\(expectedAppID)'. Use a profile whose App ID matches Bundle ID '\(app.bundleIdentifier)' or a wildcard profile.")
+                    throw SignerError.invalidApp(cause: "描述文件「\(matchedProfile.name)」的 App ID 为 \(trimmed)，但应用需要 \(expectedAppID)。请导入覆盖包名「\(app.bundleIdentifier)」的描述文件或通配描述文件；若这是带扩展（PlugIns）的应用，也可以在安装时选「移除扩展安装」或在「项目配置」开启「移除所有扩展」。")
                 }
                 return trimmed
             }
@@ -216,7 +216,7 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
 
             guard let string = String(data: plist, encoding: .utf8) else {
                 debugLog("[SideSign] AppBundleSigner.prepare error: Failed to convert plist data to XML string")
-                throw SignerError.unknown(cause: "Failed to convert plist data to XML string")
+                throw SignerError.unknown(cause: "无法把 entitlements 转成 XML。")
             }
 
             verboseLog("[SideSign] Prepared Entitlements XML for \(app.bundleIdentifier):\n\(string)")
