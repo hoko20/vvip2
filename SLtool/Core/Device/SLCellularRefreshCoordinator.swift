@@ -257,10 +257,13 @@ enum SLCellularRefreshCoordinator {
         }
         LogStore.shared.info("纯流量联动：外网阶段前无 WAN，先拉起恢复数据网快捷指令")
         restoreInternet()
-        let deadline = Date().addingTimeInterval(5)
+        // 7 秒窗口：给「SL恢复数据网」打开蜂窝 + 系统网络栈建链留足时间，
+        // 避免恢复尚未生效就进入隧道阶段、与「SL流量续签」两条快捷指令撞车。
+        // 12s 回调 + 2.4s 隧道轮询 + 7s ≈ 21.4s，仍低于 AppIntents 27s 哨兵。
+        let deadline = Date().addingTimeInterval(7)
         while Date() < deadline {
             if Task.isCancelled { return }
-            if hasInternet() {
+            if hasInternet(quick: true) {
                 clearRestoreCooldown()
                 LogStore.shared.info("纯流量联动：外网阶段 WAN 已就绪")
                 return
@@ -273,12 +276,23 @@ enum SLCellularRefreshCoordinator {
     }
 
     /// 真实外网判据：NWPath 在蜂窝刚关闭时仍可能短暂显示 satisfied，
-    /// 补一次 Apple 门户 IP 的 TCP 探测，避免误判「有外网」而跳过恢复蜂窝。
-    private static func hasInternet() -> Bool {
+    /// 补 Apple 门户 IP 的 TCP 探测，避免误判「有外网」而跳过恢复蜂窝。
+    /// 纯蜂窝刚恢复时 250ms 单次探测容易因建链抖动误判「无 WAN」，导致每一轮
+    /// 都多余拉起「恢复数据网」并与随后的「SL流量续签」撞车；故判定默认给
+    /// 3 × 500ms 机会，5/7 秒轮询则传 quick=true 用 1 × 400ms 保持轮询节奏。
+    private static func hasInternet(quick: Bool = false) -> Bool {
         let path = wanMonitor.currentPath
         guard path.status == .satisfied,
               (path.usesInterfaceType(.cellular) || path.usesInterfaceType(.wifi)) else { return false }
-        return SLLoopbackTunnel.isReachable(host: "17.0.0.1", port: 443, timeoutMs: 250)
+        if quick {
+            return SLLoopbackTunnel.isReachable(host: "17.0.0.1", port: 443, timeoutMs: 400)
+        }
+        for _ in 0..<3 {
+            if SLLoopbackTunnel.isReachable(host: "17.0.0.1", port: 443, timeoutMs: 500) {
+                return true
+            }
+        }
+        return false
     }
 
     private static func clearPending(gen: UInt64) {
