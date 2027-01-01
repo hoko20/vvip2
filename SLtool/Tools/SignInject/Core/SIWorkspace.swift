@@ -376,6 +376,27 @@ final class SIWorkspace: ObservableObject {
             throw SIError.message("证书里没有团队标识（OU），不是 Apple 开发证书")
         }
         let expiry = cert.notAfter ?? Date.distantPast
+        let serial = cert.serialNumberHex
+
+        // 同一个证书再次导入（例如从 zip 与文件夹重复扫描到）时复用旧记录，
+        // 只覆盖 p12 与密码，避免证书列表出现多张完全相同的证书。
+        if let i = index.certificates.firstIndex(where: {
+            $0.serial.caseInsensitiveCompare(serial) == .orderedSame &&
+            $0.teamID.caseInsensitiveCompare(team) == .orderedSame
+        }) {
+            let fileName = index.certificates[i].p12File
+            try await Task.detached(priority: .userInitiated) {
+                try data.write(to: SIPaths.p12(fileName), options: .atomic)
+            }.value
+            index.certificates[i].password = password
+            index.certificates[i].teamID = team
+            index.certificates[i].teamName = cert.commonName ?? index.certificates[i].teamName
+            index.certificates[i].serial = serial
+            index.certificates[i].subject = cert.commonName ?? index.certificates[i].subject
+            index.certificates[i].expiry = expiry
+            save()
+            return index.certificates[i]
+        }
 
         let id = UUID()
         let fileName = "\(id.uuidString).p12"
@@ -389,7 +410,7 @@ final class SIWorkspace: ObservableObject {
                                    password: password,
                                    teamID: team,
                                    teamName: cert.commonName ?? team,
-                                   serial: cert.serialNumberHex,
+                                   serial: serial,
                                    subject: cert.commonName ?? team,
                                    expiry: expiry)
         index.certificates.append(record)
@@ -568,11 +589,53 @@ final class SIWorkspace: ObservableObject {
             throw SIError.message("不是有效的 mobileprovision：\(error.localizedDescription)")
         }
 
+        let serials = profile.certificates.map { $0.serialNumberHex }
+        let uuidString = profile.uuid.uuidString.lowercased()
+        // 同一个 mobileprovision 重复导入（从 zip / 文件夹重复扫描或用户重复选择）时
+        // 复用旧记录并覆盖原文件，避免描述文件列表出现多份相同条目。
+        if let i = index.profiles.firstIndex(where: { existing in
+            if let existingUUID = existing.profileUUID, existingUUID.lowercased() == uuidString {
+                return true
+            }
+            return existing.name == profile.name &&
+                existing.bundleIdentifier == profile.bundleIdentifier &&
+                existing.teamIdentifier.caseInsensitiveCompare(profile.teamIdentifier) == .orderedSame &&
+                abs(existing.expiry.timeIntervalSince(profile.expirationDate)) < 1
+        }) {
+            let existing = index.profiles[i]
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try data.write(to: SIPaths.profile(existing.file), options: .atomic)
+                }.value
+            } catch {
+                throw SIError.message("保存描述文件失败：\(error.localizedDescription)")
+            }
+            let updated = SIProfile(id: existing.id,
+                                    name: profile.name,
+                                    file: existing.file,
+                                    bundleIdentifier: profile.bundleIdentifier,
+                                    teamIdentifier: profile.teamIdentifier,
+                                    teamName: profile.teamName,
+                                    expiry: profile.expirationDate,
+                                    deviceCount: profile.deviceIDs.count,
+                                    isWildcard: profile.bundleIdentifier.hasSuffix("*"),
+                                    importedAt: existing.importedAt,
+                                    profileUUID: uuidString,
+                                    certificateSerials: serials)
+            index.profiles[i] = updated
+            save()
+            return updated
+        }
+
         let id = UUID()
         let fileName = "\(id.uuidString).mobileprovision"
-        try await Task.detached(priority: .userInitiated) {
-            try data.write(to: SIPaths.profile(fileName), options: .atomic)
-        }.value
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try data.write(to: SIPaths.profile(fileName), options: .atomic)
+            }.value
+        } catch {
+            throw SIError.message("保存描述文件失败：\(error.localizedDescription)")
+        }
 
         let record = SIProfile(id: id,
                                name: profile.name,
@@ -582,7 +645,9 @@ final class SIWorkspace: ObservableObject {
                                teamName: profile.teamName,
                                expiry: profile.expirationDate,
                                deviceCount: profile.deviceIDs.count,
-                               isWildcard: profile.bundleIdentifier.hasSuffix("*"))
+                               isWildcard: profile.bundleIdentifier.hasSuffix("*"),
+                               profileUUID: uuidString,
+                               certificateSerials: serials)
         index.profiles.append(record)
         save()
         return record

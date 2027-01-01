@@ -300,15 +300,22 @@ struct SIProfile: Codable, Identifiable, Hashable {
     var deviceCount: Int
     var isWildcard: Bool
     var importedAt: Date = Date()
+    /// mobileprovision 的 UUID，用于重复导入去重（旧索引可能为 nil）
+    var profileUUID: String? = nil
+    /// 描述文件 DeveloperCertificates 里的证书序列号，用于签名前预检证书是否被包含（旧索引可能为 nil）
+    var certificateSerials: [String]? = nil
 
     var isExpired: Bool { expiry <= Date() }
 
     /// 描述文件是否覆盖某个包名（支持 com.xxx.* 通配）
     func matches(bundleID: String) -> Bool {
-        if bundleIdentifier == "*" { return true }
-        if bundleIdentifier == bundleID { return true }
-        if bundleIdentifier.hasSuffix("*") {
-            return bundleID.hasPrefix(String(bundleIdentifier.dropLast()))
+        let pattern = bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pattern.isEmpty, !target.isEmpty else { return false }
+        if pattern == "*" { return true }
+        if pattern == target { return true }
+        if pattern.hasSuffix("*") {
+            return target.hasPrefix(String(pattern.dropLast()))
         }
         return false
     }

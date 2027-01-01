@@ -85,9 +85,26 @@ final class SISigner: ObservableObject {
         guard workspace.sourceExists(project) else {
             throw SIError.message("源 IPA 已丢失（可能清理过缓存），请重新导入")
         }
+        // 三条出口（统一以 effectiveExportFormat 判断，避免 UI/产物不一致）：
+        //    - 正常签名（effectiveExportFormat=.ipa 且非 configOnlyNoSign）
+        //    - 仅修改配置不签名（configOnlyNoSign）：跳过签名、剥掉失效旧签名，产出未签名 IPA
+        //    - TIPA 免签（exportFormat=.tipa）：剥签名，产出 TIPA
+        let noSign = project.configOnlyNoSign || project.effectiveExportFormat == .tipa
+
+        // 先解析签名方案（证书 + 描述文件 + 实际包名），再改写 Info.plist。
+        // 描述文件 App ID 与项目包名不同时，这里给出要对齐后的包名，配置改写与签名必须用同一个值。
+        var importedPlan: SISigningPlan?
+        if !noSign && project.signingSource == .imported {
+            importedPlan = try SISigningMatcher.resolvePlan(project: project, index: workspace.index)
+        }
+        let targetBundleID = importedPlan?.bundleID ?? project.effectiveBundleID
+
         log(.system, "任务 打包签名")
         log(.system, "项目 \(project.effectiveName)")
-        log(.system, "包名 \(project.effectiveBundleID)")
+        log(.system, "包名 \(targetBundleID)")
+        if let plan = importedPlan, plan.aligned {
+            log(.system, "包名对齐 \(plan.originalBundleID) → \(plan.bundleID)（描述文件 \(plan.profile.name) 的 App ID 为 \(plan.profile.bundleIdentifier)）")
+        }
         log(.system, "版本 \(project.version.isEmpty ? "沿用原值" : project.version)")
 
         let work = SIPaths.work.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -105,9 +122,9 @@ final class SISigner: ObservableObject {
         }
         log(.ipa, "解包完成，找到 \(appURL.lastPathComponent)")
 
-        // 2. 改配置
+        // 2. 改配置（包名使用签名方案解析出的 targetBundleID，含对齐后的包名）
         advance(.configure, "改写应用配置…")
-        try Self.applyConfiguration(project, appURL: appURL)
+        try Self.applyConfiguration(project, bundleID: targetBundleID, appURL: appURL)
 
         if project.removeExtensions {
             try Self.stripExtensions(in: appURL)
@@ -127,16 +144,15 @@ final class SISigner: ObservableObject {
             log(.injector, "没有启用的插件，跳过注入")
         }
 
-        // 4. 签名。三种出口（统一以 effectiveExportFormat 判断，避免 UI/产物不一致）：
-        //    - 正常签名（effectiveExportFormat=.ipa 且非 configOnlyNoSign）
-        //    - 仅修改配置不签名（configOnlyNoSign）：跳过签名、剥掉失效旧签名，产出未签名 IPA
-        //    - TIPA 免签（exportFormat=.tipa）：剥签名，产出 TIPA
-        let noSign = project.configOnlyNoSign || project.effectiveExportFormat == .tipa
+        // 4. 签名。
         if !noSign {
             advance(.sign, "正在签名…")
             switch project.signingSource {
             case .imported:
-                try await signWithImported(project: project, workspace: workspace, appURL: appURL)
+                guard let plan = importedPlan else {
+                    throw SIError.message("缺少签名方案，请重试")
+                }
+                try await signWithImported(plan: plan, workspace: workspace, appURL: appURL)
             case .sltool:
                 try await SISltoolFallback.sign(appURL: appURL, project: project)
             }
@@ -173,6 +189,10 @@ final class SISigner: ObservableObject {
             p.lastOutputIPA = output.lastPathComponent
             p.lastSignedAt = Date()
             p.lastError = nil
+            // 按描述文件对齐包名后，把对齐结果写回项目，后续界面与安装使用的就是真实包名。
+            if let plan = importedPlan, plan.aligned {
+                p.bundleID = plan.bundleID
+            }
         }, id: project.id)
         LogStore.shared.info("[SignInject] \(format.title) 打包完成 \(project.effectiveName)")
         return output
@@ -197,20 +217,10 @@ final class SISigner: ObservableObject {
 
     // MARK: - 独立证书签名
 
-    private func signWithImported(project: SIProject, workspace: SIWorkspace, appURL: URL) async throws {
-        let cert: SICertificate
-        if let id = project.certificateID,
-           let selected = workspace.index.certificates.first(where: { $0.id == id }) {
-            cert = selected
-        } else {
-            guard let first = workspace.index.certificates.first else {
-                throw SIError.message("证书库是空的。请先在「证书」页导入带私钥的 .p12。")
-            }
-            cert = first
-        }
-        guard !cert.isExpired else {
-            throw SIError.message("证书 \(cert.subject) 已于 \(SICertificate.dateText(cert.expiry)) 过期，请导入当前有效的证书")
-        }
+    private func signWithImported(plan: SISigningPlan, workspace: SIWorkspace, appURL: URL) async throws {
+        let cert = plan.cert
+        let profileRecord = plan.profile
+        let bundleID = plan.bundleID
         log(.signer, "证书 \(cert.teamName.isEmpty ? cert.subject : cert.teamName)")
 
         guard FileManager.default.fileExists(atPath: SIPaths.p12(cert.p12File).path) else {
@@ -230,20 +240,11 @@ final class SISigner: ObservableObject {
         }
         log(.signer, "私钥校验通过")
 
-        let profileRecord: SIProfile
-        if let id = project.profileID,
-           let selected = workspace.index.profiles.first(where: { $0.id == id }) {
-            profileRecord = selected
-        } else {
-            let matches = workspace.index.profiles.filter {
-                !$0.isExpired && $0.matches(bundleID: project.effectiveBundleID)
-            }
-            guard let first = matches.first else {
-                throw SIError.message("没有匹配 \(project.effectiveBundleID) 的有效描述文件。请在「证书」页导入对应的 mobileprovision。")
-            }
-            profileRecord = first
+        let wildcardTag = profileRecord.isWildcard ? "（通配）" : ""
+        log(.signer, "描述文件 \(profileRecord.name) · \(profileRecord.bundleIdentifier)\(wildcardTag) · Team \(profileRecord.teamIdentifier)")
+        if plan.aligned {
+            log(.signer, "包名对齐 \(plan.originalBundleID) → \(bundleID)")
         }
-        log(.signer, "描述文件 \(profileRecord.name)")
 
         guard FileManager.default.fileExists(atPath: SIPaths.profile(profileRecord.file).path) else {
             throw SIError.message("描述文件已丢失（可能清理过缓存），请重新导入 \(profileRecord.name)")
@@ -259,6 +260,66 @@ final class SISigner: ObservableObject {
         } catch {
             throw SIError.message("描述文件解析失败：\(error.localizedDescription)")
         }
+
+        // 以描述文件内的真实字段再校验一次，防止索引元数据与文件内容不一致。
+        let certTeam = SISigningMatcher.normalizedTeamID(cert.teamID)
+        let profileTeam = SISigningMatcher.normalizedTeamID(profile.teamIdentifier)
+        guard certTeam == profileTeam else {
+            throw SIError.message("描述文件 Team 不匹配：证书 Team 为 \(cert.teamID)，描述文件「\(profileRecord.name)」Team 为 \(profile.teamIdentifier)。请导入同一 Team 的描述文件。")
+        }
+        guard SISigningMatcher.bundleMatches(pattern: profile.bundleIdentifier, bundleID: bundleID) else {
+            let liveAligned = SISigningMatcher.alignedBundleID(profile: profileRecord, current: plan.originalBundleID)
+            throw SIError.message("描述文件内容与导入记录不一致：文件里覆盖 \(profile.bundleIdentifier)，按记录对齐后的包名是 \(bundleID)（应为 \(liveAligned)）。请重新导入描述文件「\(profileRecord.name)」后再试。")
+        }
+
+        // 证书必须是描述文件 DeveloperCertificates 里列出的证书之一，否则装包时会校验失败。
+        let profileCertificates = profile.certificates
+        if profileCertificates.isEmpty {
+            log(.signer, "提示：未能读取描述文件内的证书列表，跳过证书包含校验")
+        } else if !profileCertificates.contains(where: {
+            $0.serialNumberHex.caseInsensitiveCompare(keyStore.certificate.serialNumberHex) == .orderedSame
+        }) {
+            throw SIError.message("描述文件「\(profileRecord.name)」不包含当前签名证书（\(cert.subject)）。请使用同一 Team 且创建时勾选了这张证书的描述文件，或改用描述文件包含的证书。")
+        } else {
+            log(.signer, "描述文件证书校验通过")
+        }
+
+        // 扩展（PlugIns/*.appex）需要各自匹配的描述文件。
+        // 主描述文件是通配并覆盖扩展时直接沿用；否则为每个扩展找精确/通配的可用描述文件。
+        var signingProfiles: [ProvisioningProfile] = [profile]
+        var includedProfileIDs: Set<UUID> = [profileRecord.id]
+        let extensionIDs = Self.extensionBundleIDs(in: appURL)
+        for extID in extensionIDs where !SISigningMatcher.bundleMatches(pattern: profileRecord.bundleIdentifier, bundleID: extID) {
+            guard let extRecord = SISigningMatcher.bestProfile(cert: cert,
+                                                               profiles: workspace.index.profiles,
+                                                               bundleID: extID)?.profile else {
+                log(.signer, "提示：扩展 \(extID) 没有匹配的描述文件，将沿用主描述文件；若安装失败请导入覆盖该扩展的 mobileprovision，或开启「移除所有扩展」")
+                continue
+            }
+            if includedProfileIDs.contains(extRecord.id) { continue }
+            guard FileManager.default.fileExists(atPath: SIPaths.profile(extRecord.file).path) else {
+                log(.signer, "提示：扩展描述文件 \(extRecord.name) 文件已丢失，将沿用主描述文件")
+                continue
+            }
+            do {
+                let extData = try Data(contentsOf: SIPaths.profile(extRecord.file))
+                let extProfile = try ProvisioningProfile(data: extData)
+                let extCerts = extProfile.certificates
+                if !extCerts.isEmpty,
+                   !extCerts.contains(where: {
+                       $0.serialNumberHex.caseInsensitiveCompare(keyStore.certificate.serialNumberHex) == .orderedSame
+                   }) {
+                    log(.signer, "提示：扩展描述文件 \(extRecord.name) 不包含当前证书，将沿用主描述文件")
+                    continue
+                }
+                signingProfiles.append(extProfile)
+                includedProfileIDs.insert(extRecord.id)
+                log(.signer, "扩展描述文件 \(extRecord.name) → \(extID)")
+            } catch {
+                log(.signer, "提示：扩展描述文件 \(extRecord.name) 解析失败（\(error.localizedDescription)），将沿用主描述文件")
+            }
+        }
+
         log(.signer, "执行签名…")
 
         // 签名器只用 team.identifier 生成 entitlements 前缀（application-identifier /
@@ -266,24 +327,43 @@ final class SISigner: ObservableObject {
         let team = Team(identifier: cert.teamID, name: cert.teamName, type: .organization, account: nil)
         let signer = AppBundleSigner(team: team, keyStore: keyStore)
         do {
-            try await signer.signApp(at: appURL, provisioningProfiles: [profile])
+            try await signer.signApp(at: appURL, provisioningProfiles: signingProfiles)
         } catch {
             throw SIError.message("代码签名失败：\(error.localizedDescription)")
         }
-        log(.signer, "代码签名完成")
-        LogStore.shared.info("[SignInject] 使用导入证书 \(cert.serial) 签名")
+        log(.signer, "代码签名完成\(plan.aligned ? "（包名 \(bundleID)）" : "")")
+        LogStore.shared.info("[SignInject] 使用导入证书 \(cert.serial) 签名\(plan.aligned ? "，包名对齐为 \(bundleID)" : "")")
+    }
+
+    /// 读取包内 PlugIns/*.appex 的 CFBundleIdentifier，用于匹配各自的描述文件。
+    private static func extensionBundleIDs(in appURL: URL) -> [String] {
+        let fm = FileManager.default
+        let plugins = appURL.appendingPathComponent("PlugIns", isDirectory: true)
+        guard let entries = try? fm.contentsOfDirectory(at: plugins, includingPropertiesForKeys: nil) else { return [] }
+        var ids: [String] = []
+        for appex in entries where appex.pathExtension.lowercased() == "appex" {
+            guard let data = try? Data(contentsOf: appex.appendingPathComponent("Info.plist")),
+                  let info = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any],
+                  let bid = info["CFBundleIdentifier"] as? String,
+                  !bid.isEmpty else { continue }
+            ids.append(bid)
+        }
+        return ids
     }
 
     // MARK: - 配置改写
 
-    private static func applyConfiguration(_ project: SIProject, appURL: URL) throws {
+    private static func applyConfiguration(_ project: SIProject, bundleID: String, appURL: URL) throws {
         let plistURL = appURL.appendingPathComponent("Info.plist")
         guard let data = try? Data(contentsOf: plistURL),
               var info = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any] else {
             throw SIError.message("无法读取 Info.plist")
         }
-        if !project.effectiveBundleID.isEmpty {
-            info["CFBundleIdentifier"] = project.effectiveBundleID
+        // bundleID 是签名方案解析后的最终包名（可能已按描述文件 App ID 对齐），
+        // 不能用 project.effectiveBundleID，否则 Info.plist 与描述文件会对不上。
+        let targetBundleID = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !targetBundleID.isEmpty {
+            info["CFBundleIdentifier"] = targetBundleID
         }
         if !project.displayName.isEmpty {
             info["CFBundleDisplayName"] = project.displayName
@@ -332,8 +412,8 @@ final class SISigner: ObservableObject {
         try out.write(to: plistURL, options: .atomic)
 
         // 主程序改名后，扩展标识要保持「主 id + 后缀」前缀关系，否则 installd 拒绝。
-        if !project.effectiveBundleID.isEmpty {
-            alignExtensions(in: appURL, hostID: project.effectiveBundleID)
+        if !targetBundleID.isEmpty {
+            alignExtensions(in: appURL, hostID: targetBundleID)
         }
 
         // 移除 Watch：删除 Watch App 与 WatchPlaceholder 目录

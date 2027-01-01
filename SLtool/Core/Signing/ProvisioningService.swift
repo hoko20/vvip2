@@ -98,7 +98,7 @@ final class ProvisioningService {
         throw SLToolError.message("找不到当前证书的门户 ID，请到「设置 → 签名证书」重新创建证书")
     }
 
-    /// 免费账号每年只能注册有限设备，注册后要确认真的存在。
+    /// 免费账号最多注册 3 台设备（7 天后过期），注册后要确认真的存在。
     /// 这是设备注册的唯一入口：描述文件申请内部会调用，流水线不再重复请求。
     func ensureDevice(udid: String, team: Team, session: Session) async throws -> String {
         // 这三个请求都不能用 `try? ... ?? []`：拉不到列表会被当成"设备不在团队里"，
@@ -132,7 +132,7 @@ final class ProvisioningService {
             throw SLToolError.message("设备已提交注册，但回读列表失败：\(error.localizedDescription)。请稍后重试")
         }
         guard devices.contains(where: { $0.identifier.caseInsensitiveCompare(udid) == .orderedSame }) else {
-            throw SLToolError.message("设备注册后仍未出现在列表里：这个账号的设备名额可能已满（免费账号每年 10 台），换账号或删掉旧设备后重试")
+            throw SLToolError.message("设备注册后仍未出现在列表里：这个账号的设备名额可能已满（免费账号最多 3 台、7 天后过期；付费账号每类设备每年 100 台），换账号或等旧设备过期后重试")
         }
         return udid
     }

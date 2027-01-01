@@ -247,7 +247,7 @@ struct SISignProcessView: View {
         installing = true
         Task {
             do {
-                try await signer.installIPA(url, bundleID: project.effectiveBundleID)
+                try await signer.installIPA(url, bundleID: (liveProject ?? project).effectiveBundleID)
                 withAnimation { toast = "已发送安装到设备" }
             } catch {
                 signer.errorText = error.localizedDescription

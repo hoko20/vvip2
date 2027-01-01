@@ -75,9 +75,20 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
         verboseLog("[SideSign] BundleID: \(appBundle.bundleIdentifier)")
 
         func profile(for app: AppBundle) -> ProvisioningProfile? {
-            for p in profiles where p.bundleIdentifier == app.bundleIdentifier {
-                return p
+            let bundleID = app.bundleIdentifier
+            // 1. 精确匹配优先
+            if let exact = profiles.first(where: { $0.bundleIdentifier == bundleID }) {
+                return exact
             }
+            // 2. 通配描述文件：com.xxx.* 覆盖其前缀下的主 App 与扩展，取前缀最长（最具体）的一份
+            let wildcardMatches = profiles.filter { p in
+                guard p.bundleIdentifier.hasSuffix("*") else { return false }
+                return bundleID.hasPrefix(String(p.bundleIdentifier.dropLast()))
+            }
+            if let best = wildcardMatches.max(by: { $0.bundleIdentifier.count < $1.bundleIdentifier.count }) {
+                return best
+            }
+            // 3. 兜底：沿用第一份（兼容旧调用方只传一份 profile 的行为）
             return profiles.first
         }
 

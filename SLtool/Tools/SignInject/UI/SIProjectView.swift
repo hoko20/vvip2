@@ -13,6 +13,10 @@ struct SIProjectView: View {
     @State private var showDylibPicker = false
     @State private var showDylibFileManager = false
     @State private var showEdit = false
+    @State private var showProfilePicker = false
+    @State private var navigateToCertificates = false
+    @State private var preflightMessage = ""
+    @State private var showPreflightAlert = false
     @State private var infoExpanded = false
     @State private var showCrashInfo = false
     @State private var showProcess = false
@@ -61,6 +65,16 @@ struct SIProjectView: View {
                         Label("仅修改配置（不签名）", systemImage: project?.configOnlyNoSign == true ? "checkmark" : "slider.horizontal.3")
                     }
                     if !workspace.index.certificates.isEmpty {
+                        Button {
+                            update { p in
+                                p.configOnlyNoSign = false
+                                p.signingSource = .imported
+                                p.certificateID = nil
+                            }
+                        } label: {
+                            Label("自动选择证书",
+                                  systemImage: (!projectConfigOnly && project?.signingSource == .imported && project?.certificateID == nil) ? "checkmark" : "wand.and.stars")
+                        }
                         Divider()
                         ForEach(workspace.index.certificates) { cert in
                             Button {
@@ -132,6 +146,23 @@ struct SIProjectView: View {
         }
         .sheet(isPresented: $showCrashInfo) { crashInfoSheet }
         .sheet(isPresented: $showEdit) { editSheet }
+        .sheet(isPresented: $showProfilePicker) {
+            DocumentPicker(types: [.data], asCopy: true) { url in
+                showProfilePicker = false
+                Task { await importProfileFromPicker(url) }
+            }
+            .ignoresSafeArea()
+        }
+        .navigationDestination(isPresented: $navigateToCertificates) {
+            SICertificateView()
+        }
+        .alert("还缺少签名材料", isPresented: $showPreflightAlert) {
+            Button("导入描述文件") { showProfilePicker = true }
+            Button("管理证书") { navigateToCertificates = true }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text(preflightMessage)
+        }
         .fullScreenCover(isPresented: $showProcess) {
             if let project {
                 SISignProcessView(signer: signer, workspace: workspace, project: project) {
@@ -597,6 +628,10 @@ struct SIProjectView: View {
                 if project.signingSource == .imported {
                     // 导入的证书：列表选择，首项「仅修改配置不签名」，其后自动匹配 + 证书列表
                     certList(project)
+                    // 描述文件状态 / 切换 / 缺失诊断：只在真正需要签名时展示
+                    if !project.configOnlyNoSign && project.effectiveExportFormat == .ipa {
+                        profileSection(project)
+                    }
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
@@ -619,9 +654,9 @@ struct SIProjectView: View {
         }
     }
 
-    /// 证书选择列表：首项「仅修改配置不签名」，其后直接列出证书，点击即用该证书签名。
-    /// 已移除「自动匹配证书」与「描述文件」两行（显示意义不大）：描述文件由引擎按包名自动匹配，
-    /// 这里不再单独暴露；选中证书即明确指定 certificateID。
+    /// 证书选择列表：首项「仅修改配置不签名」，其后是自动选择与证书列表。
+    /// 未点选任何证书（certificateID=nil）时由引擎按「证书 + 描述文件 + 包名」自动匹配；
+    /// 描述文件状态与切换在下方 profileSection 单独展示。
     private func certList(_ project: SIProject) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             signOptionRow(icon: "slider.horizontal.3",
@@ -629,6 +664,19 @@ struct SIProjectView: View {
                           subtitle: "只改写配置与装配插件，导出未签名 IPA",
                           selected: project.configOnlyNoSign) {
                 update { $0.configOnlyNoSign = true }
+            }
+
+            if !workspace.index.certificates.isEmpty {
+                signOptionRow(icon: "wand.and.stars",
+                              title: "自动选择证书",
+                              subtitle: "按包名与可用描述文件自动匹配证书",
+                              selected: !project.configOnlyNoSign && project.signingSource == .imported && project.certificateID == nil) {
+                    update { p in
+                        p.configOnlyNoSign = false
+                        p.signingSource = .imported
+                        p.certificateID = nil
+                    }
+                }
             }
 
             if workspace.index.certificates.isEmpty {
@@ -645,7 +693,7 @@ struct SIProjectView: View {
                 ForEach(workspace.index.certificates) { cert in
                     signOptionRow(icon: "key.fill",
                                   title: cert.teamName.isEmpty ? cert.subject : cert.teamName,
-                                  subtitle: "\(cert.subject) · \(SICertificate.dateText(cert.expiry))",
+                                  subtitle: "\(cert.subject) · \(cert.isExpired ? "已过期" : "有效至 \(SICertificate.dateText(cert.expiry))")",
                                   selected: !project.configOnlyNoSign && project.certificateID == cert.id) {
                         update { p in p.configOnlyNoSign = false; p.signingSource = .imported; p.certificateID = cert.id }
                     }
@@ -687,6 +735,166 @@ struct SIProjectView: View {
         }
         .buttonStyle(.plain)
         .overlay(alignment: .bottom) { Rectangle().fill(SIPalette.hairline).frame(height: 0.6) }
+    }
+
+    // MARK: - 描述文件状态 / 选择
+
+    /// 描述文件区块：自动匹配结果、不可用原因、手动切换与导入入口。
+    /// 之前这部分完全隐藏在引擎里，用户导入 p12 后只能等打包失败才知道缺描述文件。
+    @ViewBuilder
+    private func profileSection(_ project: SIProject) -> some View {
+        if let cert = SISigningMatcher.resolveCertificate(project: project, index: workspace.index) {
+            profileCard(project: project, cert: cert)
+        } else {
+            HStack(spacing: 7) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(SIPalette.warning)
+                Text("还没有可用证书：请先导入带私钥的 .p12。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(SIPalette.warning)
+                Spacer(minLength: 0)
+            }
+            .padding(11)
+            .background(SIPalette.fill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        }
+    }
+
+    private func profileCard(project: SIProject, cert: SICertificate) -> some View {
+        let index = workspace.index
+        let bid = project.effectiveBundleID
+        let resolved = SISigningMatcher.resolveProfile(project: project, cert: cert, profiles: index.profiles)
+        let profile = resolved.profile
+        let ev = resolved.evaluation
+        let evals = SISigningMatcher.evaluations(cert: cert, profiles: index.profiles, bundleID: bid)
+
+        var statusColor = SIPalette.celadon
+        var statusIcon = "doc.text.fill"
+        var title = "描述文件"
+        var detail = ""
+        var warning: String? = nil
+        var warningIsDanger = false
+
+        if let profile, let ev {
+            if ev.isUsable {
+                title = profile.name
+                detail = SISigningMatcher.summary(profile) + (resolved.explicit ? " · 手动选择" : " · 自动匹配")
+                if ev.containsCertificate == nil {
+                    warning = "旧描述文件记录里没有证书列表，签名时会解析文件再校验是否包含当前证书。"
+                }
+            } else if ev.requiresBundleAlignment {
+                // 同团队、未过期、包含当前证书，只是 App ID 与项目包名不同：
+                // 签名器会自动把 App 包名对齐为描述文件 App ID，这里提前说明，不让用户误以为不可用。
+                let aligned = SISigningMatcher.alignedBundleID(profile: profile, current: bid)
+                statusColor = SIPalette.warning
+                statusIcon = "arrow.triangle.swap"
+                title = profile.name
+                detail = SISigningMatcher.summary(profile) + (resolved.explicit ? " · 手动选择" : " · 自动匹配")
+                warning = "描述文件 App ID 为 \(profile.bundleIdentifier)，与项目包名 \(bid) 不一致；签名时会自动把包名对齐为 \(aligned)，无需手动修改，打包完成后项目包名会同步更新。"
+            } else {
+                statusColor = SIPalette.danger
+                statusIcon = "exclamationmark.triangle.fill"
+                title = "\(profile.name)（不可用）"
+                detail = ev.issueText ?? "不可用"
+                warning = "所选描述文件不可用：请在「切换」里改用自动匹配，或重新导入匹配的描述文件。"
+                warningIsDanger = true
+            }
+        } else {
+            statusColor = SIPalette.warning
+            statusIcon = "exclamationmark.triangle.fill"
+            title = "未找到可用描述文件"
+            detail = index.profiles.isEmpty ? "证书库还没有 .mobileprovision" : "已有 \(index.profiles.count) 份，但没有可用于当前证书和包名 \(bid) 的"
+            var lines: [String] = []
+            if !index.profiles.isEmpty {
+                for item in evals.prefix(3) {
+                    if let issue = item.issueText {
+                        lines.append("• \(item.profile.name)：\(issue)")
+                    }
+                }
+            }
+            let tip = "点右上「切换」→「导入描述文件」，导入 Team \(cert.teamID) 且创建时勾选了当前证书的 mobileprovision；描述文件 App ID 与项目包名不同时签名器会自动对齐包名。"
+            lines.append(tip)
+            warning = lines.joined(separator: "\n")
+            warningIsDanger = true
+        }
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: statusIcon)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(statusColor)
+                    .padding(.top, 1)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(SIPalette.ink)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(detail)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(SIPalette.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
+                Menu {
+                    Button {
+                        update { $0.profileID = nil }
+                    } label: {
+                        Label(resolved.explicit ? "自动匹配（推荐）" : "当前：自动匹配",
+                              systemImage: resolved.explicit ? "wand.and.stars" : "checkmark")
+                    }
+                    if !evals.isEmpty {
+                        Divider()
+                        ForEach(evals) { item in
+                            Button {
+                                update { $0.profileID = item.profile.id }
+                            } label: {
+                                Label(profileMenuTitle(item),
+                                      systemImage: project.profileID == item.profile.id ? "checkmark" : (item.canSignWithAlignedBundle ? "doc.text" : "exclamationmark.triangle"))
+                            }
+                        }
+                    }
+                    Divider()
+                    Button { showProfilePicker = true } label: {
+                        Label("导入描述文件…", systemImage: "doc.badge.plus")
+                    }
+                    Button { navigateToCertificates = true } label: {
+                        Label("管理证书与描述文件", systemImage: "key.fill")
+                    }
+                } label: {
+                    Text("切换")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(SIPalette.celadon)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(SIPalette.celadonSoft, in: Capsule())
+                }
+            }
+            if let warning {
+                Text(warning)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(warningIsDanger ? SIPalette.danger : SIPalette.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+        }
+        .padding(11)
+        .background(SIPalette.fill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+    }
+
+    private func profileMenuTitle(_ item: SIProfileEvaluation) -> String {
+        let name = item.profile.name
+        let bundle = item.profile.bundleIdentifier
+        if item.isUsable {
+            return "\(name) · \(bundle)"
+        }
+        if item.requiresBundleAlignment {
+            return "\(name) · \(bundle)（签名时对齐包名）"
+        }
+        if item.canSignWithAlignedBundle {
+            return "\(name) · \(bundle)"
+        }
+        return "\(name) · \(bundle)（\(item.issueText ?? "不可用")）"
     }
 
     // MARK: - 主二进制信息卡
@@ -840,8 +1048,28 @@ struct SIProjectView: View {
         let symbol = isTipa ? "shippingbox" : (configOnly ? "slider.horizontal.3" : "signature")
         return SIBottomBar {
             SIPrimaryButton(title: title, systemImage: symbol, loading: signer.running) {
-                showProcess = true
+                startSigning(project)
             }
+        }
+    }
+
+    /// 点「打包签名」前先做本地预检：缺证书 / 证书过期 / 描述文件缺失或不匹配时
+    /// 直接弹出可操作的原因，而不是进入过程页解包、注入后才发现签不了。
+    private func startSigning(_ project: SIProject) {
+        if let issue = SISigningMatcher.preflightFailure(project: project, index: workspace.index) {
+            preflightMessage = issue
+            showPreflightAlert = true
+            return
+        }
+        showProcess = true
+    }
+
+    private func importProfileFromPicker(_ url: URL) async {
+        do {
+            let profile = try await workspace.importProfile(from: url)
+            withAnimation { toast = "已导入描述文件 \(profile.name)" }
+        } catch {
+            withAnimation { signer.errorText = error.localizedDescription }
         }
     }
 
@@ -907,6 +1135,7 @@ struct SIProjectView: View {
     }
 
     private func applyEdit() {
+        let oldBundleID = project?.effectiveBundleID ?? ""
         update { p in
             let name = editName.trimmingCharacters(in: .whitespacesAndNewlines)
             if !name.isEmpty { p.name = name }
@@ -914,6 +1143,10 @@ struct SIProjectView: View {
             p.bundleID = editBundleID.trimmingCharacters(in: .whitespacesAndNewlines)
             p.version = editVersion.trimmingCharacters(in: .whitespacesAndNewlines)
             p.build = editBuild.trimmingCharacters(in: .whitespacesAndNewlines)
+            // 包名变了，之前手动选的描述文件很可能不再匹配，回到自动匹配避免误用。
+            if p.effectiveBundleID != oldBundleID {
+                p.profileID = nil
+            }
         }
         showEdit = false
         withAnimation { toast = "已保存，重新打包后生效" }

@@ -908,7 +908,7 @@ struct SIHomeView: View {
                 .font(.system(size: 17, weight: .semibold))
                 .foregroundStyle(SIPalette.ink)
             helpLine("1", "导入 IPA", "点 + 或把 IPA 从「文件」App 分享进来，每个 IPA 是一个独立项目。")
-            helpLine("2", "配置", "在详情页改名称 / 包名 / 图标，选导入的 P12 + 描述文件（企业证书优先）。")
+            helpLine("2", "配置", "在详情页改名称 / 包名 / 图标，选导入的 P12 与匹配的 mobileprovision（Team ID、Bundle ID 必须一致）。")
             helpLine("3", "注入", "添加 .dylib 或 zip/deb 包；LoadControl 支持开关、排序与崩溃自愈。")
             helpLine("4", "打包与安装", "底部「打包签名」生成 IPA；完成后在过程页点「安装」发送到设备，或返回首页分享。")
             Text("工具与 SLtool 自身的账号、证书、应用数据完全隔离。Bundle ID 需匹配描述文件的 App ID，或用通配描述文件。")

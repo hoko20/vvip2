@@ -20,6 +20,7 @@ struct SICertificateView: View {
     @State private var showPasswordSheet = false
     @State private var importing = false
     @State private var errorText: String?
+    @State private var noticeText: String?
     @State private var toast: String?
     @State private var renameCert: SICertificate?
     @State private var renameProfile: SIProfile?
@@ -38,6 +39,21 @@ struct SICertificateView: View {
                         .foregroundStyle(SIPalette.danger)
                         .fixedSize(horizontal: false, vertical: true)
                         .textSelection(.enabled)
+                }
+                if let noticeText {
+                    HStack(alignment: .top, spacing: 7) {
+                        Image(systemName: "info.circle.fill")
+                            .font(.system(size: 11))
+                            .foregroundStyle(SIPalette.info)
+                        Text(noticeText)
+                            .font(.system(size: 11))
+                            .foregroundStyle(SIPalette.info)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .textSelection(.enabled)
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(SIPalette.info.opacity(0.08), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
                 }
             }
             .padding(.horizontal, 16)
@@ -148,6 +164,9 @@ struct SICertificateView: View {
         VStack(alignment: .leading, spacing: 10) {
             SISection(title: "签名证书",
                       subtitle: "\(workspace.index.certificates.count) 张 · \(workspace.index.profiles.count) 份描述文件")
+            if let hint = profileCoverageHint {
+                profileCoverageBanner(hint)
+            }
             if workspace.index.certificates.isEmpty {
                 emptyHint("还没有证书", "右上角 + 可导入 .p12 / .pfx、证书 zip 包或整个文件夹。")
             } else {
@@ -158,10 +177,58 @@ struct SICertificateView: View {
         }
     }
 
-    /// 与证书同团队的描述文件（按 teamID 匹配；没有同团队时退回全部，便于查看）。
+    /// 证书与描述文件覆盖情况提示：只有 p12 或 Team 不一致时主动提醒，
+    /// 避免用户以为「导入了证书就能签名」，到打包页才报没有匹配描述文件。
+    private var profileCoverageHint: String? {
+        let certs = workspace.index.certificates
+        guard !certs.isEmpty else { return nil }
+        if workspace.index.profiles.isEmpty {
+            return "只有 .p12 证书不能完成签名，还需要与包名匹配的 .mobileprovision（Team ID 需与证书一致）。可把 .p12 与 .mobileprovision 放进同一个 zip 一次导入。"
+        }
+        let certTeams = Set(certs.map { $0.teamID.uppercased() })
+        let profileTeams = Set(workspace.index.profiles.map { $0.teamIdentifier.uppercased() })
+        if certTeams.isDisjoint(with: profileTeams) {
+            return "已导入的描述文件与证书不在同一 Team（证书 \(certTeams.sorted().joined(separator: " / "))，描述文件 \(profileTeams.sorted().joined(separator: " / "))），签名时会提示 Team 不匹配。"
+        }
+        return nil
+    }
+
+    private func profileCoverageBanner(_ text: String) -> some View {
+        HStack(alignment: .top, spacing: 9) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(SIPalette.warning)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(text)
+                    .font(.system(size: 11))
+                    .foregroundStyle(SIPalette.ink)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button { showProfilePicker = true } label: {
+                    Text("导入描述文件")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(SIPalette.celadon)
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .background(SIPalette.warning.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(SIPalette.warning.opacity(0.25), lineWidth: 0.8)
+        )
+    }
+
+    /// 与证书同团队的描述文件（按 teamID 匹配并排序：有效优先、到期晚优先）。
+    /// 不再退回全部描述文件——把其它团队的描述文件挂在证书下面会误导用户以为已经匹配。
     private func profiles(for cert: SICertificate) -> [SIProfile] {
-        let matched = workspace.index.profiles.filter { $0.teamIdentifier == cert.teamID }
-        return matched.isEmpty ? workspace.index.profiles : matched
+        workspace.index.profiles
+            .filter { $0.teamIdentifier.caseInsensitiveCompare(cert.teamID) == .orderedSame }
+            .sorted { a, b in
+                if a.isExpired != b.isExpired { return !a.isExpired }
+                return a.expiry > b.expiry
+            }
     }
 
     private func certRow(_ cert: SICertificate) -> some View {
@@ -197,6 +264,16 @@ struct SICertificateView: View {
                     }
                     .font(.system(size: 10))
                     .foregroundStyle(SIPalette.celadon)
+                } else {
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 9))
+                        Text("缺少同团队描述文件（.mobileprovision）")
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .font(.system(size: 10))
+                    .foregroundStyle(SIPalette.warning)
                 }
             }
             .contentShape(Rectangle())
@@ -321,6 +398,13 @@ struct SICertificateView: View {
     private func startImport(_ urls: [URL], context: String) {
         guard !urls.isEmpty else { return }
         errorText = nil
+        noticeText = nil
+        // 只选 mobileprovision 时不需要询问 p12 密码，直接导入。
+        let allProfiles = urls.allSatisfy { $0.pathExtension.lowercased() == "mobileprovision" }
+        if allProfiles {
+            Task { @MainActor in await performImport(urls: urls, password: "", context: context) }
+            return
+        }
         pendingURLs = urls
         importContext = context
         password = ""
@@ -329,6 +413,7 @@ struct SICertificateView: View {
 
     private func startImportPrompt(context: String) {
         errorText = nil
+        noticeText = nil
         pendingURLs = []
         importContext = context
         password = ""
@@ -346,31 +431,55 @@ struct SICertificateView: View {
             return
         }
         Task { @MainActor in
-            importing = true
-            defer { importing = false }
-            do {
-                let result = try await workspace.importCertificateSources(from: urls, password: pw)
-                pendingURLs = []
-                var parts: [String] = []
-                if !result.certificates.isEmpty { parts.append("证书 \(result.certificates.count)") }
-                if !result.profiles.isEmpty { parts.append("描述文件 \(result.profiles.count)") }
-                var message = "已导入 " + parts.joined(separator: " · ")
-                if !result.messages.isEmpty {
-                    errorText = result.messages.joined(separator: "\n")
-                    message += "（部分文件失败）"
-                }
-                withAnimation { toast = message }
-                _ = context
-            } catch {
-                errorText = error.localizedDescription
+            await performImport(urls: urls, password: pw, context: context)
+        }
+    }
+
+    private func performImport(urls: [URL], password pw: String, context: String) async {
+        importing = true
+        defer { importing = false }
+        errorText = nil
+        noticeText = nil
+        do {
+            let result = try await workspace.importCertificateSources(from: urls, password: pw)
+            pendingURLs = []
+            var parts: [String] = []
+            if !result.certificates.isEmpty { parts.append("证书 \(result.certificates.count)") }
+            if !result.profiles.isEmpty { parts.append("描述文件 \(result.profiles.count)") }
+            var message = "已导入 " + parts.joined(separator: " · ")
+            if !result.messages.isEmpty {
+                errorText = result.messages.joined(separator: "\n")
+                message += "（部分文件失败）"
             }
+
+            // 导入 p12 后如果还没有描述文件，明确提示还缺什么，而不是静默成功。
+            let index = workspace.index
+            if !result.certificates.isEmpty && index.profiles.isEmpty {
+                noticeText = "证书已导入，但签名还需要 .mobileprovision。请继续导入与包名匹配的描述文件；把 .p12 和 .mobileprovision 放进同一个 zip 可以一次导入。"
+            } else if !result.certificates.isEmpty && !result.profiles.isEmpty {
+                let certTeams = Set(index.certificates.map { $0.teamID.uppercased() })
+                let profileTeams = Set(index.profiles.map { $0.teamIdentifier.uppercased() })
+                if certTeams.isDisjoint(with: profileTeams) {
+                    noticeText = "导入的描述文件与证书不在同一 Team：证书 \(certTeams.sorted().joined(separator: " / "))，描述文件 \(profileTeams.sorted().joined(separator: " / "))。签名时需要 Team ID 一致的 mobileprovision。"
+                }
+            }
+            withAnimation { toast = message }
+            _ = context
+        } catch {
+            errorText = error.localizedDescription
         }
     }
 
     private func importProfileDirect(_ url: URL) async {
         errorText = nil
+        noticeText = nil
         do {
             let profile = try await workspace.importProfile(from: url)
+            let certs = workspace.index.certificates
+            let teams = Set(certs.map { $0.teamID.uppercased() })
+            if !teams.isEmpty && !teams.contains(profile.teamIdentifier.uppercased()) {
+                noticeText = "已导入描述文件「\(profile.name)」，但它的 Team（\(profile.teamIdentifier)）与现有证书（\(teams.sorted().joined(separator: " / "))）不一致，签名仍会提示 Team 不匹配。"
+            }
             withAnimation { toast = "已导入 \(profile.name)" }
         } catch {
             errorText = error.localizedDescription
@@ -511,7 +620,7 @@ struct SICertificateView: View {
 
                     let linked = profiles(for: cert)
                     if linked.isEmpty {
-                        detailGroup("关联描述文件", [("状态", "暂无。可在右上 + 导入 .mobileprovision")])
+                        detailGroup("关联描述文件", [("状态", "暂无同团队描述文件。可在右上 + 导入 .mobileprovision；签名必须同时有匹配的描述文件。")])
                     } else {
                         ForEach(linked) { profile in
                             detailGroup("描述文件：\(profile.name)", [
