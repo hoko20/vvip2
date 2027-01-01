@@ -1,5 +1,4 @@
 import Foundation
-import Network
 import UIKit
 
 /// 无 Wi-Fi 纯流量续签联动协调器（分阶段：外网阶段 / 隧道阶段）。
@@ -42,13 +41,6 @@ enum SLCellularRefreshCoordinator {
     /// 12s 回调 + 2.4s 隧道轮询合计 ≈ 14.4s，低于 AppIntents 27s 哨兵。
     /// 回调时刻意保持蜂窝数据关闭，不再等待外网（外网请求已前置到隧道阶段之前）。
     private static let wanPollIntervalNanos: UInt64 = 200_000_000
-
-    /// 常驻监控外网路径，避免每次等待都新建 NWPathMonitor 并在回调里 cancel/resume 造成挂死。
-    private static let wanMonitor: NWPathMonitor = {
-        let monitor = NWPathMonitor()
-        monitor.start(queue: DispatchQueue.global(qos: .utility))
-        return monitor
-    }()
 
     private static let lock = NSLock()
     private static var generation: UInt64 = 0
@@ -247,8 +239,7 @@ enum SLCellularRefreshCoordinator {
     }
 
     /// 外网阶段前置：若上一次停在「关蜂窝数据」状态，先恢复蜂窝并等 WAN 就绪再发门户请求。
-    /// 有界轮询常驻 `wanMonitor.currentPath`，不在 pathUpdateHandler 里 cancel/resume，
-    /// 超时直接放行交给证书层重试兜底，不会挂死。
+    /// 有界轮询 `hasInternet()`（接口层 IPv4 快照），超时直接放行交给证书层重试兜底，不会挂死。
     static func ensureInternetBeforePortal() async {
         guard SLCellularRefreshSettings.enabled, SLLoopbackTunnel.isNoWiFi() else { return }
         if hasInternet() {
@@ -263,7 +254,7 @@ enum SLCellularRefreshCoordinator {
         let deadline = Date().addingTimeInterval(7)
         while Date() < deadline {
             if Task.isCancelled { return }
-            if hasInternet(quick: true) {
+            if hasInternet() {
                 clearRestoreCooldown()
                 LogStore.shared.info("纯流量联动：外网阶段 WAN 已就绪")
                 return
@@ -275,24 +266,15 @@ enum SLCellularRefreshCoordinator {
         LogStore.shared.warn("纯流量联动：外网阶段等待 WAN 超时，交给证书层重试兜底")
     }
 
-    /// 真实外网判据：NWPath 在蜂窝刚关闭时仍可能短暂显示 satisfied，
-    /// 补 Apple 门户 IP 的 TCP 探测，避免误判「有外网」而跳过恢复蜂窝。
-    /// 纯蜂窝刚恢复时 250ms 单次探测容易因建链抖动误判「无 WAN」，导致每一轮
-    /// 都多余拉起「恢复数据网」并与随后的「SL流量续签」撞车；故判定默认给
-    /// 3 × 500ms 机会，5/7 秒轮询则传 quick=true 用 1 × 400ms 保持轮询节奏。
-    private static func hasInternet(quick: Bool = false) -> Bool {
-        let path = wanMonitor.currentPath
-        guard path.status == .satisfied,
-              (path.usesInterfaceType(.cellular) || path.usesInterfaceType(.wifi)) else { return false }
-        if quick {
-            return SLLoopbackTunnel.isReachable(host: "17.0.0.1", port: 443, timeoutMs: 400)
-        }
-        for _ in 0..<3 {
-            if SLLoopbackTunnel.isReachable(host: "17.0.0.1", port: 443, timeoutMs: 500) {
-                return true
-            }
-        }
-        return false
+    /// 外网判据：以接口层 IPv4 快照为准（与 isCellularOnly / isNoWiFi 同源）。
+    /// 不再用 NWPath.usesInterfaceType + 裸 TCP 17.0.0.1:443 探测：
+    /// 纯蜂窝 + 回环 VPN 环境下 NWPath 接口判定会漏掉 cellular，且裸 TCP 探测
+    /// 在蜂窝建链抖动时假阴性，导致明明 Apple 门户请求已经成功（06:55:42~43），
+    /// 仍判「外网阶段前无 WAN」并多余拉起「SL恢复数据网」，与随后的
+    /// 「SL流量续签」两条系统快捷指令抢调度，12s 内收不到回调。
+    /// 这里用 getifaddrs 判 pdp_ip* / en0,en1 有有效 IPv4，稳定且与隧道阶段判据一致。
+    private static func hasInternet() -> Bool {
+        SLLoopbackTunnel.isCellularOnly() || !SLLoopbackTunnel.isNoWiFi()
     }
 
     private static func clearPending(gen: UInt64) {
