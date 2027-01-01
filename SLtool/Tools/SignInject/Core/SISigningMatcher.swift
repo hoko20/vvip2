@@ -188,22 +188,11 @@ enum SISigningMatcher {
 
     // MARK: - 证书 / 描述文件解析
 
-    /// 未指定证书时优先选「有可用描述文件且未过期」的证书，其次未过期，最后才退回第一张。
+    /// 只使用用户在「签名证书」列表中明确选择的证书（对齐 LCSign 的 selectedCertificateID），
+    /// 不再自动挑选证书：未选择时视为缺少签名证书，由预检提示用户先选一张。
     static func resolveCertificate(project: SIProject, index: SIWorkspaceIndex) -> SICertificate? {
-        if let id = project.certificateID,
-           let selected = index.certificates.first(where: { $0.id == id }) {
-            return selected
-        }
-        guard !index.certificates.isEmpty else { return nil }
-        let bid = normalizedBundleID(project.effectiveBundleID)
-        let sorted = index.certificates.sorted { a, b in
-            if a.isExpired != b.isExpired { return !a.isExpired }
-            let aHasProfile = bestAlignableProfile(cert: a, profiles: index.profiles, bundleID: bid) != nil
-            let bHasProfile = bestAlignableProfile(cert: b, profiles: index.profiles, bundleID: bid) != nil
-            if aHasProfile != bHasProfile { return aHasProfile }
-            return a.expiry > b.expiry
-        }
-        return sorted.first
+        guard let id = project.certificateID else { return nil }
+        return index.certificates.first(where: { $0.id == id })
     }
 
     /// 解析项目最终使用的描述文件（包含可能需要对齐包名的情形）。
@@ -231,7 +220,7 @@ enum SISigningMatcher {
             throw SIError.message("证书库是空的。请先在「证书」页导入带私钥的 .p12 与匹配的 mobileprovision。")
         }
         guard let cert = resolveCertificate(project: project, index: index) else {
-            throw SIError.message("没有可用的签名证书。请在「证书」页导入带私钥的 .p12。")
+            throw SIError.message("还没有选择签名证书。请在项目页「签名证书」列表里点选一张证书后再签名。")
         }
         guard !cert.isExpired else {
             throw SIError.message("证书「\(cert.teamName.isEmpty ? cert.subject : cert.teamName)」已于 \(SICertificate.dateText(cert.expiry)) 过期，请导入当前有效的证书。")

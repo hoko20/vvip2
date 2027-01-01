@@ -94,18 +94,19 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
 
         /// 多描述文件打分：精确 = 1000000 + 长度，通配按前缀长度，最长前缀优先；
         /// 都不匹配返回 -1（由调用方回退到主描述文件并明确告警）。
-        func resolveProfile(for app: AppBundle) -> ProvisioningProfile? {
+        /// matched = false 表示用的是回退的主描述文件（LCSign 对无匹配描述的扩展同样这么做）。
+        func resolveProfile(for app: AppBundle) -> (profile: ProvisioningProfile, matched: Bool)? {
             let bundleID = app.bundleIdentifier
             let scored = profiles.map { ($0, Self.profileMatchScore($0, bundleID: bundleID)) }
             if let best = scored.filter({ $0.1 >= 0 }).max(by: { $0.1 < $1.1 }) {
                 let kind = best.1 >= 1_000_000 ? "exact" : "wildcard"
                 verboseLog("[SideSign] Profile match for '\(bundleID)': \(best.0.name) (\(best.0.bundleIdentifier)) score=\(best.1) [\(kind)]")
-                return best.0
+                return (best.0, true)
             }
             if let fallback = profiles.first {
-                verboseLog("[SideSign] WARNING: No provisioning profile matches Bundle ID '\(bundleID)'; falling back to main profile '\(fallback.name)' (\(fallback.bundleIdentifier)). The signed app may fail to install.")
+                verboseLog("[SideSign] WARNING: No provisioning profile matches Bundle ID '\(bundleID)'; falling back to main profile '\(fallback.name)' (\(fallback.bundleIdentifier)) like LCSign does. The extension keeps the main profile's entitlements.")
                 debugLog("[SideSign] Profile fallback for '\(bundleID)' -> '\(fallback.bundleIdentifier)'")
-                return fallback
+                return (fallback, false)
             }
             return nil
         }
@@ -115,11 +116,13 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
         func prepare(_ app: AppBundle, applyCustomEntitlements: Bool) throws {
             verboseLog("[SideSign] AppBundleSigner.prepare started for: \(app.bundleIdentifier)")
 
-            guard let matchedProfile = resolveProfile(for: app) else {
+            guard let resolved = resolveProfile(for: app) else {
                 debugLog("[SideSign] AppBundleSigner.prepare error: Missing provisioning profile")
                 verboseLog("[SideSign] BundleID: \(app.bundleIdentifier)")
                 throw SignerError.missingProvisioningProfile(bundleIdentifier: app.bundleIdentifier)
             }
+            let matchedProfile = resolved.profile
+            let profileMatchedBundle = resolved.matched
 
             var filteredEntitlements = matchedProfile.entitlements
             verboseLog("[SideSign] Original profile entitlements: \(filteredEntitlements)")
@@ -177,6 +180,13 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
                     return trimmed
                 }
                 guard trimmed == expectedAppID else {
+                    if !profileMatchedBundle {
+                        // 扩展没有匹配的描述文件，沿用主描述文件（与 LCSign 的
+                        // "No selected provisioning profile matches Bundle ID: %s, using the main profile" 一致）：
+                        // entitlements 原样保留主 App 的 application-identifier，不中断签名。
+                        verboseLog("[SideSign] WARNING: Bundle '\(app.bundleIdentifier)' has no matching profile; using main profile '\(matchedProfile.name)' with its entitlements unchanged (application-identifier='\(trimmed)').")
+                        return trimmed
+                    }
                     throw SignerError.invalidApp(cause: "Provisioning profile '\(matchedProfile.name)' has application-identifier '\(trimmed)', but the app requires '\(expectedAppID)'. Use a profile whose App ID matches Bundle ID '\(app.bundleIdentifier)' or a wildcard profile.")
                 }
                 return trimmed

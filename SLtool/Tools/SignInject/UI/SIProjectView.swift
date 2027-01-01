@@ -2,8 +2,9 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// 项目详情：LCSign 式单页长卡片流。
-/// 项目头 → 输出 → 已注入插件 → 项目配置 → 签名证书 → 主二进制信息，
-/// 底部固定「打包签名」（完成后在过程页安装）。所有控件都对应真实能力，不放假入口。
+/// 项目头 → 输出 → 已注入插件 → 签名证书 → 主二进制信息；
+/// 底栏「项目配置」点击弹出配置面板，「签名并安装」执行打包与安装（完成后在过程页安装）。
+/// 所有控件都对应真实能力，不放假入口。
 struct SIProjectView: View {
     let projectID: UUID
     @StateObject private var workspace = SIWorkspace.shared
@@ -33,6 +34,8 @@ struct SIProjectView: View {
     @State private var showClearPluginsAlert = false
     @State private var pluginSortAscending = true
     @State private var showAdvancedConfig = false
+    /// 项目配置弹层（对齐 LCSign：底栏「项目配置」点击弹出，不再内嵌在主页长流里）
+    @State private var showConfigSheet = false
 
     // 编辑表单的临时值
     @State private var editName = ""
@@ -70,16 +73,6 @@ struct SIProjectView: View {
                         Label("仅修改配置（不签名）", systemImage: project?.configOnlyNoSign == true ? "checkmark" : "slider.horizontal.3")
                     }
                     if !workspace.index.certificates.isEmpty {
-                        Button {
-                            update { p in
-                                p.configOnlyNoSign = false
-                                p.signingSource = .imported
-                                p.certificateID = nil
-                            }
-                        } label: {
-                            Label("自动选择证书",
-                                  systemImage: (!projectConfigOnly && project?.signingSource == .imported && project?.certificateID == nil) ? "checkmark" : "wand.and.stars")
-                        }
                         Divider()
                         ForEach(workspace.index.certificates) { cert in
                             Button {
@@ -149,19 +142,14 @@ struct SIProjectView: View {
             }
             .ignoresSafeArea()
         }
-        .sheet(isPresented: $showCrashInfo) { crashInfoSheet }
         .sheet(isPresented: $showEdit) { editSheet }
+        .sheet(isPresented: $showConfigSheet) {
+            if let project { configSheet(project) }
+        }
         .sheet(isPresented: $showProfilePicker) {
             DocumentPicker(types: [.data], asCopy: true) { url in
                 showProfilePicker = false
                 Task { await importProfileFromPicker(url) }
-            }
-            .ignoresSafeArea()
-        }
-        .sheet(isPresented: $showEntitlementsPicker) {
-            DocumentPicker(types: [.data], asCopy: true) { url in
-                showEntitlementsPicker = false
-                importEntitlements(url)
             }
             .ignoresSafeArea()
         }
@@ -191,17 +179,6 @@ struct SIProjectView: View {
                 }
             }
         }
-        .alert("最低系统版本", isPresented: $showMinOSAlert) {
-            TextField("例如 15.0", text: $editMinOS)
-                .keyboardType(.decimalPad)
-            Button("取消", role: .cancel) {}
-            Button("确定") {
-                let v = editMinOS.trimmingCharacters(in: .whitespaces)
-                update { $0.minOSVersion = v }
-            }
-        } message: {
-            Text("填写应用声明的最低 iOS 版本。留空则保持原始值。")
-        }
         .overlay(alignment: .top) { toastView }
     }
 
@@ -209,23 +186,20 @@ struct SIProjectView: View {
 
     @ViewBuilder
     private func content(_ project: SIProject) -> some View {
-        ScrollViewReader { proxy in
-            VStack(spacing: 0) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        headerCard(project)
-                        outputCard(project)
-                        pluginsCard(project)
-                        configCard(project).id("configCard")
-                        signingCard(project)
-                        binaryInfoCard(project)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 12)
-                    .padding(.bottom, 20)
+        VStack(spacing: 0) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    headerCard(project)
+                    outputCard(project)
+                    pluginsCard(project)
+                    signingCard(project)
+                    binaryInfoCard(project)
                 }
-                bottomBar(project, proxy: proxy)
+                .padding(.horizontal, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 20)
             }
+            bottomBar(project)
         }
     }
 
@@ -569,12 +543,56 @@ struct SIProjectView: View {
         }
     }
 
-    // MARK: - 项目配置卡
+    // MARK: - 项目配置弹层（对齐 LCSign：底栏「项目配置」点击弹出）
+
+    private func configSheet(_ project: SIProject) -> some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    configCard(project)
+                }
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 24)
+            }
+            .background(SIPalette.paper.ignoresSafeArea())
+            .navigationTitle("项目配置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("完成") { showConfigSheet = false }
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(SIPalette.celadon)
+                }
+            }
+            .sheet(isPresented: $showEntitlementsPicker) {
+                DocumentPicker(types: [.data], asCopy: true) { url in
+                    showEntitlementsPicker = false
+                    importEntitlements(url)
+                }
+                .ignoresSafeArea()
+            }
+        }
+        .sheet(isPresented: $showCrashInfo) { crashInfoSheet }
+        .alert("最低系统版本", isPresented: $showMinOSAlert) {
+            TextField("例如 15.0", text: $editMinOS)
+                .keyboardType(.decimalPad)
+            Button("取消", role: .cancel) {}
+            Button("确定") {
+                let v = editMinOS.trimmingCharacters(in: .whitespaces)
+                update { $0.minOSVersion = v }
+            }
+        } message: {
+            Text("填写应用声明的最低 iOS 版本。留空则保持原始值。")
+        }
+        .presentationDetents([.large])
+        .presentationDragIndicator(.visible)
+    }
 
     private func configCard(_ project: SIProject) -> some View {
         SICard(padding: 15) {
             VStack(alignment: .leading, spacing: 12) {
-                SISection(title: "项目配置")
+                SISection(title: "功能开关")
 
                 // ---- 核心开关：两列磁贴，对齐 LCSign 项目配置网格 ----
                 LazyVGrid(columns: [
@@ -841,29 +859,19 @@ struct SIProjectView: View {
         }
     }
 
-    /// 证书选择列表：首项「仅修改配置不签名」，其后是自动选择与证书列表。
-    /// 未点选任何证书（certificateID=nil）时由引擎按「证书 + 描述文件 + 包名」自动匹配；
-    /// 描述文件状态与切换在下方 profileSection 单独展示。
+    /// 证书选择列表：首项「仅修改配置不签名」，其后是证书库列表。
+    /// 对齐 LCSign：必须明确选择一张证书（不再提供「自动选择证书」），
+    /// 未选择时由预检提示先选证书；描述文件仍按 Bundle ID 自动匹配或在下方手动切换。
     private func certList(_ project: SIProject) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
+        let hasSelection: Bool = project.certificateID.map { id in
+            workspace.index.certificates.contains { $0.id == id }
+        } ?? false
+        return VStack(alignment: .leading, spacing: 0) {
             signOptionRow(icon: "slider.horizontal.3",
                           title: "仅修改配置（不签名）",
                           subtitle: "只改写配置与装配插件，导出未签名 IPA",
                           selected: project.configOnlyNoSign) {
                 update { $0.configOnlyNoSign = true }
-            }
-
-            if !workspace.index.certificates.isEmpty {
-                signOptionRow(icon: "wand.and.stars",
-                              title: "自动选择证书",
-                              subtitle: "按包名与可用描述文件自动匹配证书",
-                              selected: !project.configOnlyNoSign && project.signingSource == .imported && project.certificateID == nil) {
-                    update { p in
-                        p.configOnlyNoSign = false
-                        p.signingSource = .imported
-                        p.certificateID = nil
-                    }
-                }
             }
 
             if workspace.index.certificates.isEmpty {
@@ -877,6 +885,13 @@ struct SIProjectView: View {
                 }
                 .padding(.vertical, 10)
             } else {
+                if !project.configOnlyNoSign && !hasSelection {
+                    Text("请选择一张签名证书")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(SIPalette.warning)
+                        .padding(.top, 8)
+                        .padding(.bottom, 2)
+                }
                 ForEach(workspace.index.certificates) { cert in
                     signOptionRow(icon: "key.fill",
                                   title: cert.teamName.isEmpty ? cert.subject : cert.teamName,
@@ -937,7 +952,9 @@ struct SIProjectView: View {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.system(size: 11))
                     .foregroundStyle(SIPalette.warning)
-                Text("还没有可用证书：请先导入带私钥的 .p12。")
+                Text(workspace.index.certificates.isEmpty
+                     ? "还没有可用证书：请先导入带私钥的 .p12。"
+                     : "还没有选择签名证书：请在上方列表点选一张证书后再签名。")
                     .font(.system(size: 11))
                     .foregroundStyle(SIPalette.warning)
                 Spacer(minLength: 0)
@@ -1226,19 +1243,17 @@ struct SIProjectView: View {
 
     // MARK: - 底部操作栏
 
-    private func bottomBar(_ project: SIProject, proxy: ScrollViewProxy) -> some View {
+    private func bottomBar(_ project: SIProject) -> some View {
         let isTipa = project.effectiveExportFormat == .tipa
         let configOnly = project.configOnlyNoSign
-        // 对齐 LCSign 底栏：左「项目配置」快速跳转到配置卡，右主按钮「签名并安装」。
+        // 对齐 LCSign 底栏：左「项目配置」点击弹出配置面板，右主按钮「签名并安装」。
         // 签名完成后过程页自动安装（IPA）；TIPA / 仅改配置只打包。
         let title = isTipa ? "打包 TIPA" : (configOnly ? "仅修改配置（不签名）" : "签名并安装")
         let symbol = isTipa ? "shippingbox" : (configOnly ? "slider.horizontal.3" : "signature")
         return SIBottomBar {
             HStack(spacing: 10) {
                 Button {
-                    withAnimation(.easeInOut(duration: 0.25)) {
-                        proxy.scrollTo("configCard", anchor: .top)
-                    }
+                    showConfigSheet = true
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "slider.horizontal.3")

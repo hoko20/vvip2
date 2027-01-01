@@ -455,6 +455,20 @@ final class SISigner: ObservableObject {
             notes.append("最低系统版本 \(project.minOSVersion)")
         }
 
+        // 移除 Watch：删除 Watch App / WatchPlaceholder 目录，并清理 Info.plist 里残留的
+        // Watch 组件配置（对齐 LCSign：即使没有 Watch 目录也会清残留配置）。
+        if project.removeWatch {
+            var changed = removeWatch(in: appURL)
+            for key in ["WKWatchKitApp", "WKOnlyWatchApp", "WKCompanionAppBundleIdentifier", "WKAppBundleIdentifier"]
+            where info[key] != nil {
+                info.removeValue(forKey: key)
+                changed = true
+            }
+            if changed {
+                notes.append("已移除 Watch 内容与残留配置")
+            }
+        }
+
         let out = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
         try out.write(to: plistURL, options: .atomic)
 
@@ -462,18 +476,35 @@ final class SISigner: ObservableObject {
         if !targetBundleID.isEmpty {
             alignExtensions(in: appURL, hostID: targetBundleID)
         }
-
-        // 移除 Watch：删除 Watch App 与 WatchPlaceholder 目录
-        if project.removeWatch, removeWatch(in: appURL) {
-            notes.append("已移除 Watch 内容")
-        }
         return notes
+    }
+
+    /// CFBundleIconFiles 里的每个条目都能在包里找到对应图片（含 @2x/@3x 变体）时视为有效。
+    private static func iconReferencesAreValid(_ info: [String: Any], in appURL: URL) -> Bool {
+        guard let names = info["CFBundleIconFiles"] as? [String], !names.isEmpty else { return false }
+        let fm = FileManager.default
+        let exts = ["png", "jpg", "jpeg"]
+        for name in names where !name.isEmpty {
+            let base = (name as NSString).deletingPathExtension
+            var found = false
+            for ext in exts {
+                let candidates = ["\(base).\(ext)", "\(base)@2x.\(ext)", "\(base)@3x.\(ext)"]
+                if candidates.contains(where: { fm.fileExists(atPath: appURL.appendingPathComponent($0).path) }) {
+                    found = true
+                    break
+                }
+            }
+            if !found { return false }
+        }
+        return true
     }
 
     /// 修复白色图标：桌面图标变白通常是因为重签后系统按 CFBundleIconName 去 Assets.car
     /// 找图标失败。这里把图标引用改写成包内实际存在的图片文件名（去掉 @2x/@3x 与扩展名），
     /// 同时清掉 CFBundleIconName，让系统直接读包内 PNG。
+    /// 若现有 CFBundleIconFiles 已全部指向包内真实图片则跳过（对齐 LCSign）。
     private static func fixWhiteIcon(in appURL: URL, info: inout [String: Any]) -> String? {
+        if iconReferencesAreValid(info, in: appURL) { return nil }
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(at: appURL,
                                                         includingPropertiesForKeys: [.isRegularFileKey],
