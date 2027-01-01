@@ -28,6 +28,11 @@ struct SIProjectView: View {
     @State private var depsExpanded = false
     @State private var editingOutputName = false
     @State private var outputNameDraft = ""
+    // LCSign 对齐新增状态：Entitlements 导入、清空插件确认、插件排序方向、高级设置折叠
+    @State private var showEntitlementsPicker = false
+    @State private var showClearPluginsAlert = false
+    @State private var pluginSortAscending = true
+    @State private var showAdvancedConfig = false
 
     // 编辑表单的临时值
     @State private var editName = ""
@@ -153,6 +158,22 @@ struct SIProjectView: View {
             }
             .ignoresSafeArea()
         }
+        .sheet(isPresented: $showEntitlementsPicker) {
+            DocumentPicker(types: [.data], asCopy: true) { url in
+                showEntitlementsPicker = false
+                importEntitlements(url)
+            }
+            .ignoresSafeArea()
+        }
+        .alert("清空插件", isPresented: $showClearPluginsAlert) {
+            Button("取消", role: .cancel) {}
+            Button("清空", role: .destructive) {
+                update { p in p.dylibs.removeAll() }
+                withAnimation { toast = "已清空插件列表" }
+            }
+        } message: {
+            Text("将从当前项目移除全部已注入插件（Dylibs 里的文件不会被删除）。")
+        }
         .navigationDestination(isPresented: $navigateToCertificates) {
             SICertificateView()
         }
@@ -188,21 +209,23 @@ struct SIProjectView: View {
 
     @ViewBuilder
     private func content(_ project: SIProject) -> some View {
-        VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    headerCard(project)
-                    outputCard(project)
-                    pluginsCard(project)
-                    configCard(project)
-                    signingCard(project)
-                    binaryInfoCard(project)
+        ScrollViewReader { proxy in
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        headerCard(project)
+                        outputCard(project)
+                        pluginsCard(project)
+                        configCard(project).id("configCard")
+                        signingCard(project)
+                        binaryInfoCard(project)
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, 20)
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 12)
-                .padding(.bottom, 20)
+                bottomBar(project, proxy: proxy)
             }
-            bottomBar(project)
         }
     }
 
@@ -312,22 +335,31 @@ struct SIProjectView: View {
                 .padding(.vertical, 10)
                 .background(SIPalette.fill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
 
-                // 导出格式：标签在左、IPA/TIPA 分段在右同行（对齐 LCSign 图1）
+                // 导出格式 / 压缩级别：标签在左、胶囊分段在右（对齐 LCSign）
                 HStack(spacing: 12) {
                     Text("导出格式")
                         .font(.system(size: 12))
                         .foregroundStyle(SIPalette.secondary)
-                    Spacer(minLength: 8)
-                    Picker("", selection: Binding(
-                        get: { project.exportFormat },
-                        set: { v in update { $0.exportFormat = v } }
-                    )) {
-                        ForEach(SIExportFormat.allCases) { f in
-                            Text(f.title).tag(f)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .frame(width: 168)
+                        .frame(width: 56, alignment: .leading)
+                    SISegmentedPicker(options: SIExportFormat.allCases,
+                                      selection: Binding(
+                                        get: { project.exportFormat },
+                                        set: { v in update { $0.exportFormat = v } }
+                                      ),
+                                      title: { $0.title })
+                }
+
+                HStack(spacing: 12) {
+                    Text("压缩级别")
+                        .font(.system(size: 12))
+                        .foregroundStyle(SIPalette.secondary)
+                        .frame(width: 56, alignment: .leading)
+                    SISegmentedPicker(options: SICompressionLevel.allCases,
+                                      selection: Binding(
+                                        get: { project.compressionLevel },
+                                        set: { v in update { $0.compressionLevel = v } }
+                                      ),
+                                      title: { $0.title })
                 }
 
                 if let output = workspace.outputURL(project), let signedAt = project.lastSignedAt {
@@ -347,7 +379,7 @@ struct SIProjectView: View {
                 } else {
                     Text(project.effectiveExportFormat == .tipa
                          ? "TIPA 免签打包，供越狱 / TrollStore 使用。"
-                         : "签名后在这里分享 IPA 安装包。")
+                         : "签名并安装后在这里分享 IPA 安装包。")
                         .font(.system(size: 11))
                         .foregroundStyle(SIPalette.secondary)
                 }
@@ -366,35 +398,10 @@ struct SIProjectView: View {
     private func pluginsCard(_ project: SIProject) -> some View {
         SICard(padding: 14) {
             VStack(alignment: .leading, spacing: 10) {
-                HStack {
+                HStack(spacing: 8) {
                     SISection(title: "已注入插件", subtitle: "\(project.dylibs.count)")
-                    Spacer()
-                    Menu {
-                        Button { showDylibPicker = true } label: {
-                            Label("系统文件", systemImage: "doc.badge.plus")
-                        }
-                        Button { showDylibFileManager = true } label: {
-                            Label("从本地文件", systemImage: "folder")
-                        }
-                    } label: {
-                        Image(systemName: "plus")
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(SIPalette.celadon)
-                    }
-                }
-
-                // LoadControl：插件加载方式开关（插件功能，放在插件区）
-                SIToggleRow(title: "LoadControl",
-                            subtitle: "由内置 Loader 运行时加载插件，支持开关 / 排序 / 崩溃自愈；关闭则用经典静态注入。切换后需重新签名。",
-                            on: Binding(get: { project.useLoadControl },
-                                        set: { v in update { $0.useLoadControl = v } }),
-                            divider: !project.dylibs.isEmpty)
-
-                if project.useLoadControl {
-                    SIToggleRow(title: "崩溃自愈",
-                                subtitle: "同一插件连续崩溃自动禁用，避免无限闪退",
-                                on: Binding(get: { project.crashSelfHeal },
-                                            set: { v in update { $0.crashSelfHeal = v } }))
+                    Spacer(minLength: 4)
+                    pluginToolbar(project)
                 }
 
                 if project.dylibs.isEmpty {
@@ -416,6 +423,74 @@ struct SIProjectView: View {
                 }
             }
         }
+    }
+
+    /// 插件区工具栏：排序 / 分享全部 / 清空 / 添加（对齐 LCSign 插件区右上角图标组）。
+    private func pluginToolbar(_ project: SIProject) -> some View {
+        let hasDylibs = !project.dylibs.isEmpty
+        return HStack(spacing: 15) {
+            Button { sortDylibs() } label: {
+                Image(systemName: "arrow.up.arrow.down")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(project.dylibs.count > 1 ? SIPalette.celadon : SIPalette.tertiary)
+            }
+            .buttonStyle(.plain)
+            .disabled(project.dylibs.count < 2)
+
+            Button { shareAllDylibs(project) } label: {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(hasDylibs ? SIPalette.celadon : SIPalette.tertiary)
+            }
+            .buttonStyle(.plain)
+            .disabled(!hasDylibs)
+
+            Button { showClearPluginsAlert = true } label: {
+                Image(systemName: "trash")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(hasDylibs ? SIPalette.danger.opacity(0.85) : SIPalette.tertiary)
+            }
+            .buttonStyle(.plain)
+            .disabled(!hasDylibs)
+
+            Menu {
+                Button { showDylibPicker = true } label: {
+                    Label("系统文件", systemImage: "doc.badge.plus")
+                }
+                Button { showDylibFileManager = true } label: {
+                    Label("从本地文件", systemImage: "folder")
+                }
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(SIPalette.celadon)
+            }
+        }
+    }
+
+    /// 按名称排序插件（升序 / 降序切换），并重排 order 供 LoadControl 使用。
+    private func sortDylibs() {
+        pluginSortAscending.toggle()
+        let ascending = pluginSortAscending
+        update { p in
+            p.dylibs.sort { a, b in
+                let r = a.displayName.localizedCaseInsensitiveCompare(b.displayName)
+                return ascending ? r == .orderedAscending : r == .orderedDescending
+            }
+            for i in p.dylibs.indices { p.dylibs[i].order = i }
+        }
+    }
+
+    /// 一次性分享当前项目的全部插件 dylib。
+    private func shareAllDylibs(_ project: SIProject) {
+        let urls = project.dylibs.map { SIPaths.dylib($0.fileName) }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+        guard !urls.isEmpty else {
+            withAnimation { toast = "插件文件已丢失，无法分享" }
+            return
+        }
+        let copies = SLShareExport.prepare(urls)
+        SLSharePresenter.present(SLShareItem(copies, cleanup: { SLShareExport.clean(copies) }))
     }
 
     private func dylibRow(_ ref: SIDylibRef, index: Int, total: Int, project: SIProject) -> some View {
@@ -498,61 +573,45 @@ struct SIProjectView: View {
 
     private func configCard(_ project: SIProject) -> some View {
         SICard(padding: 15) {
-            VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 12) {
                 SISection(title: "项目配置")
-                    .padding(.bottom, 6)
 
-                // ---- 信息改写类（对齐 LCSign，全部真实落地）----
-                SIToggleRow(title: "开启文件访问",
-                            subtitle: "在「文件」App 直接访问应用文档",
-                            on: Binding(get: { project.enableFileAccess },
-                                        set: { v in update { $0.enableFileAccess = v } }))
-
-                SIToggleRow(title: "移除应用跳转",
-                            subtitle: "移除 URL Scheme 配置，避免抢占已装应用的跳转",
-                            on: Binding(get: { project.removeURLSchemes },
-                                        set: { v in update { $0.removeURLSchemes = v } }))
-
-                SIToggleRow(title: "修复深色图标",
-                            subtitle: "禁止 iOS 18 图标自动深色/浅色切换",
-                            on: Binding(get: { project.fixDarkIcon },
-                                        set: { v in update { $0.fixDarkIcon = v } }))
-
-                SIToggleRow(title: "移除 Watch",
-                            subtitle: "删除 Watch App 与 WatchPlaceholder 目录",
-                            on: Binding(get: { project.removeWatch },
-                                        set: { v in update { $0.removeWatch = v } }))
-
-                SIToggleRow(title: "移除所有扩展（PlugIns）",
-                            subtitle: "省 App ID 名额；会同时移除多任务组件",
-                            on: Binding(get: { project.removeExtensions },
-                                        set: { v in update { $0.removeExtensions = v } }))
-
-                SIToggleRow(title: "新插件放在最前",
-                            subtitle: "仅影响之后新导入的插件顺序",
-                            on: Binding(get: { project.newDylibFirst },
-                                        set: { v in update { $0.newDylibFirst = v } }))
-
-                // 游戏模式：Menu 选择
-                Menu {
-                    ForEach(SIGameMode.allCases) { mode in
-                        Button {
-                            update { $0.gameMode = mode }
-                        } label: {
-                            if mode == project.gameMode {
-                                Label(mode.title, systemImage: "checkmark")
-                            } else {
-                                Text(mode.title)
-                            }
-                        }
-                    }
-                } label: {
-                    SIValueRow(title: "游戏模式",
-                               subtitle: "声明 App 是否支持游戏模式",
-                               value: project.gameMode.title)
+                // ---- 核心开关：两列磁贴，对齐 LCSign 项目配置网格 ----
+                LazyVGrid(columns: [
+                    GridItem(.flexible(), spacing: 10),
+                    GridItem(.flexible(), spacing: 10)
+                ], spacing: 10) {
+                    configTile(title: "开启文件访问", icon: "folder",
+                               value: project.enableFileAccess) { v in update { $0.enableFileAccess = v } }
+                    configTile(title: "移除应用跳转", icon: "arrow.up.right.square",
+                               value: project.removeURLSchemes) { v in update { $0.removeURLSchemes = v } }
+                    configTile(title: "修复文件导入", icon: "square.and.arrow.down",
+                               value: project.fixFileImport) { v in update { $0.fixFileImport = v } }
+                    gameModeTile(project)
+                    configTile(title: "修复白色图标", icon: "photo",
+                               value: project.fixWhiteIcon) { v in update { $0.fixWhiteIcon = v } }
+                    configTile(title: "修复深色图标", icon: "moon",
+                               value: project.fixDarkIcon) { v in update { $0.fixDarkIcon = v } }
+                    configTile(title: "移除 Watch", icon: "applewatch",
+                               value: project.removeWatch) { v in update { $0.removeWatch = v } }
+                    configTile(title: "移除 Embedded", icon: "doc",
+                               value: project.removeEmbedded) { v in update { $0.removeEmbedded = v } }
                 }
-                .buttonStyle(.plain)
-                .overlay(alignment: .bottom) { Rectangle().fill(SIPalette.hairline).frame(height: 0.6) }
+
+                // 直接注入主程序（关闭 LoadControl 即经典静态注入）+ 崩溃自愈
+                VStack(alignment: .leading, spacing: 6) {
+                    configTile(title: "直接注入主程序", icon: "bolt",
+                               active: !project.useLoadControl) {
+                        update { $0.useLoadControl.toggle() }
+                    }
+                    if project.useLoadControl {
+                        SIToggleRow(title: "崩溃自愈",
+                                    subtitle: "同一插件连续崩溃自动禁用，避免无限闪退",
+                                    on: Binding(get: { project.crashSelfHeal },
+                                                set: { v in update { $0.crashSelfHeal = v } }),
+                                    divider: false)
+                    }
+                }
 
                 // 最低系统版本：Menu 选择常用档 + 自定义
                 Menu {
@@ -579,11 +638,61 @@ struct SIProjectView: View {
                 .buttonStyle(.plain)
                 .overlay(alignment: .bottom) { Rectangle().fill(SIPalette.hairline).frame(height: 0.6) }
 
-                SIToggleRow(title: "签完用 SLtool 证书重签",
-                            subtitle: "备用方案：先按上面证书签，再用 SLtool 账号证书覆盖",
-                            on: Binding(get: { workspace.index.useSLtoolResign },
-                                        set: { workspace.setUseSLtoolResign($0) }),
-                            divider: true)
+                // Entitlements：导入 / 清除自定义权限
+                Menu {
+                    Button { showEntitlementsPicker = true } label: {
+                        Label(project.customEntitlementsName == nil ? "导入 Entitlements…" : "重新导入 Entitlements…",
+                              systemImage: "square.and.arrow.down")
+                    }
+                    if project.customEntitlementsName != nil {
+                        Button(role: .destructive) {
+                            clearEntitlements()
+                        } label: {
+                            Label("清除自定义 Entitlements", systemImage: "trash")
+                        }
+                    }
+                } label: {
+                    SIValueRow(title: "Entitlements",
+                               subtitle: "合并额外权限到主 App（身份字段仍由描述文件决定）",
+                               value: project.customEntitlementsName ?? "未设置")
+                }
+                .buttonStyle(.plain)
+                .overlay(alignment: .bottom) { Rectangle().fill(SIPalette.hairline).frame(height: 0.6) }
+
+                // 高级设置（默认折叠）
+                Button {
+                    withAnimation(.easeInOut(duration: 0.18)) { showAdvancedConfig.toggle() }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("高级设置")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(SIPalette.celadon)
+                        Image(systemName: showAdvancedConfig ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(SIPalette.celadon)
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if showAdvancedConfig {
+                    VStack(alignment: .leading, spacing: 0) {
+                        SIToggleRow(title: "移除所有扩展（PlugIns）",
+                                    subtitle: "省 App ID 名额；会同时移除多任务组件",
+                                    on: Binding(get: { project.removeExtensions },
+                                                set: { v in update { $0.removeExtensions = v } }))
+                        SIToggleRow(title: "新插件放在最前",
+                                    subtitle: "仅影响之后新导入的插件顺序",
+                                    on: Binding(get: { project.newDylibFirst },
+                                                set: { v in update { $0.newDylibFirst = v } }))
+                        SIToggleRow(title: "签完用 SLtool 证书重签",
+                                    subtitle: "备用方案：先按上面证书签，再用 SLtool 账号证书覆盖",
+                                    on: Binding(get: { workspace.index.useSLtoolResign },
+                                                set: { workspace.setUseSLtoolResign($0) }),
+                                    divider: false)
+                    }
+                }
 
                 if project.useLoadControl {
                     Button { showCrashInfo = true } label: {
@@ -592,10 +701,88 @@ struct SIProjectView: View {
                             .foregroundStyle(SIPalette.celadon)
                     }
                     .buttonStyle(.plain)
-                    .padding(.top, 8)
                 }
             }
         }
+    }
+
+    // MARK: - 配置磁贴
+
+    private func configTileLabel(title: String, icon: String, active: Bool) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(active ? SIPalette.celadon : SIPalette.secondary)
+                .frame(width: 20)
+            Text(title)
+                .font(.system(size: 12, weight: active ? .semibold : .regular))
+                .foregroundStyle(SIPalette.ink)
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+            Spacer(minLength: 0)
+            if active {
+                Image(systemName: "checkmark.circle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(SIPalette.celadon)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(active ? SIPalette.celadonSoft : SIPalette.fill,
+                    in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .stroke(active ? SIPalette.celadonLine : Color.clear, lineWidth: 1)
+        )
+    }
+
+    private func configTile(title: String, icon: String, active: Bool, action: @escaping () -> Void) -> some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.15)) { action() }
+        } label: {
+            configTileLabel(title: title, icon: icon, active: active)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func configTile(title: String, icon: String, value: Bool, set: @escaping (Bool) -> Void) -> some View {
+        configTile(title: title, icon: icon, active: value) { set(!value) }
+    }
+
+    private func gameModeTile(_ project: SIProject) -> some View {
+        Menu {
+            ForEach(SIGameMode.allCases) { mode in
+                Button {
+                    update { $0.gameMode = mode }
+                } label: {
+                    if mode == project.gameMode {
+                        Label(mode.title, systemImage: "checkmark")
+                    } else {
+                        Text(mode.title)
+                    }
+                }
+            }
+        } label: {
+            configTileLabel(title: project.gameMode == .keep ? "游戏模式" : "游戏模式 · \(project.gameMode.title)",
+                            icon: "gamecontroller",
+                            active: project.gameMode != .keep)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func importEntitlements(_ url: URL) {
+        do {
+            let count = try workspace.importEntitlements(projectID: projectID, from: url)
+            withAnimation { toast = "已导入 Entitlements \(count) 项" }
+        } catch {
+            withAnimation { signer.errorText = error.localizedDescription }
+        }
+    }
+
+    private func clearEntitlements() {
+        workspace.clearEntitlements(projectID: projectID)
+        withAnimation { toast = "已清除自定义 Entitlements" }
     }
 
     // MARK: - 签名证书卡
@@ -1039,16 +1226,40 @@ struct SIProjectView: View {
 
     // MARK: - 底部操作栏
 
-    private func bottomBar(_ project: SIProject) -> some View {
+    private func bottomBar(_ project: SIProject, proxy: ScrollViewProxy) -> some View {
         let isTipa = project.effectiveExportFormat == .tipa
         let configOnly = project.configOnlyNoSign
-        // 统一为「打包签名」：只做改写 + 注入 + 签名 + 打包，不再直接安装。
-        // 打包完成后在过程页底部点「安装」即可（图2/图3）。免签/仅配置保持各自文案。
-        let title = isTipa ? "打包 TIPA" : (configOnly ? "仅修改配置（不签名）" : "打包签名")
+        // 对齐 LCSign 底栏：左「项目配置」快速跳转到配置卡，右主按钮「签名并安装」。
+        // 签名完成后过程页自动安装（IPA）；TIPA / 仅改配置只打包。
+        let title = isTipa ? "打包 TIPA" : (configOnly ? "仅修改配置（不签名）" : "签名并安装")
         let symbol = isTipa ? "shippingbox" : (configOnly ? "slider.horizontal.3" : "signature")
         return SIBottomBar {
-            SIPrimaryButton(title: title, systemImage: symbol, loading: signer.running) {
-                startSigning(project)
+            HStack(spacing: 10) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        proxy.scrollTo("configCard", anchor: .top)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.system(size: 13, weight: .semibold))
+                        Text("项目配置")
+                            .font(.system(size: 13.5, weight: .semibold))
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 13)
+                    .foregroundStyle(SIPalette.celadonDeep)
+                    .background(SIPalette.celadonSoft, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .stroke(SIPalette.celadonLine, lineWidth: 1)
+                    )
+                }
+                .buttonStyle(.plain)
+
+                SIPrimaryButton(title: title, systemImage: symbol, loading: signer.running) {
+                    startSigning(project)
+                }
             }
         }
     }

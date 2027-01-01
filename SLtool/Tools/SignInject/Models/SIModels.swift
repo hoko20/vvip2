@@ -73,6 +73,8 @@ enum SILoadMode: String, Codable, CaseIterable, Identifiable {
 /// 打包导出格式。IPA 走完整签名；TIPA 是免签包（保留原始签名/未签名状态直接打包，
 /// 供越狱或 TrollStore 等环境使用），不消耗证书与描述文件。
 enum SIExportFormat: String, Codable, CaseIterable, Identifiable {
+    /// 默认：按签名流程输出 IPA；只有显式选择 TIPA 才走免签打包。
+    case auto = "default"
     case ipa
     case tipa
 
@@ -80,6 +82,7 @@ enum SIExportFormat: String, Codable, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
+        case .auto: return "默认"
         case .ipa: return "IPA"
         case .tipa: return "TIPA"
         }
@@ -87,8 +90,27 @@ enum SIExportFormat: String, Codable, CaseIterable, Identifiable {
 
     var detail: String {
         switch self {
+        case .auto: return "默认：签名后打包 IPA"
         case .ipa: return "签名后打包，可直接安装"
         case .tipa: return "免签打包，供越狱 / TrollStore 使用"
+        }
+    }
+}
+
+/// 打包压缩级别（对齐 LCSign 的 快速 / 标准 / 最高）。
+/// 对应 SideSign 的 libdeflate 压缩等级：1 / 6 / 9。
+enum SICompressionLevel: String, Codable, CaseIterable, Identifiable {
+    case fast
+    case balanced
+    case best
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .fast: return "快速"
+        case .balanced: return "标准"
+        case .best: return "最高"
         }
     }
 }
@@ -215,10 +237,43 @@ struct SIProject: Codable, Identifiable, Hashable {
     var gameMode: SIGameMode = .keep
     /// 最低系统版本：空=保持原始，否则写入 MinimumOSVersion
     var minOSVersion: String = ""
-    /// 导出格式：签名 IPA / 免签 TIPA
-    var exportFormat: SIExportFormat = .ipa
+    /// 导出格式：默认 / 签名 IPA / 免签 TIPA
+    var exportFormat: SIExportFormat = .auto
     /// 自定义输出文件名（可含或不含扩展名）；为空 = 自动生成。用户点文件名就地编辑，实时写入。
     var outputFileName: String = ""
+
+    // MARK: - 对齐 LCSign 配置：新增字段用可选原始值存储，兼容旧 index.json
+
+    /// 压缩级别原始值（nil = 标准）
+    var compressionLevelRaw: String? = nil
+    /// 修复白色图标：重写 Info.plist 图标引用，解决签名后桌面图标变白
+    var fixWhiteIconRaw: Bool? = nil
+    /// 修复文件导入：额外注入 FileImportFix，修复自签名 App 文件选择器无响应
+    var fixFileImportRaw: Bool? = nil
+    /// 移除 Embedded：不向签名产物写入 embedded.mobileprovision
+    var removeEmbeddedRaw: Bool? = nil
+    /// 自定义 Entitlements 显示名（文件本体存 projectDir/custom_entitlements.plist）
+    var customEntitlementsName: String? = nil
+
+    var compressionLevel: SICompressionLevel {
+        get { SICompressionLevel(rawValue: compressionLevelRaw ?? "") ?? .balanced }
+        set { compressionLevelRaw = newValue.rawValue }
+    }
+
+    var fixWhiteIcon: Bool {
+        get { fixWhiteIconRaw ?? false }
+        set { fixWhiteIconRaw = newValue }
+    }
+
+    var fixFileImport: Bool {
+        get { fixFileImportRaw ?? false }
+        set { fixFileImportRaw = newValue }
+    }
+
+    var removeEmbedded: Bool {
+        get { removeEmbeddedRaw ?? false }
+        set { removeEmbeddedRaw = newValue }
+    }
 
     var createdAt: Date = Date()
     var modifiedAt: Date = Date()
@@ -238,7 +293,8 @@ struct SIProject: Codable, Identifiable, Hashable {
     /// 实际导出格式。仅修改配置（不签名）时强制 IPA——它产出的就是未签名 IPA，
     /// 引擎、文件名、UI 文案都以此为唯一依据，避免出现「按钮写 TIPA、产物却是 IPA」的不一致。
     var effectiveExportFormat: SIExportFormat {
-        configOnlyNoSign ? .ipa : exportFormat
+        if configOnlyNoSign { return .ipa }
+        return exportFormat == .tipa ? .tipa : .ipa
     }
 
     /// 最终产物文件名：自定义名优先（去掉用户填写的扩展名，统一按实际导出格式补），否则按 名称_版本-signed.格式 生成。
@@ -369,9 +425,17 @@ enum SIPaths {
     static func icon(_ id: UUID) -> URL {
         projectDir(id).appendingPathComponent("icon.png")
     }
+    /// 项目自定义 Entitlements（plist 格式，仅证书签名时合并到主 App）
+    static func customEntitlements(_ id: UUID) -> URL {
+        projectDir(id).appendingPathComponent("custom_entitlements.plist")
+    }
     /// 内置 LoadControl loader（随 SLtool.app 一起发布，注入目标 IPA 用）
     static var bundledLoader: URL? {
         Bundle.main.url(forResource: "SILoader", withExtension: "dylib")
+    }
+    /// 内置 FileImportFix（修复自签名 App 文件选择器无响应）
+    static var bundledFileImportFix: URL? {
+        Bundle.main.url(forResource: "SIFileImportFix", withExtension: "dylib")
     }
     static var loaderTemplate: URL? {
         Bundle.main.url(forResource: "SILoaderConfig", withExtension: "json")

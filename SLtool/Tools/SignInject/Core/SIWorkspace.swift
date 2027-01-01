@@ -328,6 +328,43 @@ final class SIWorkspace: ObservableObject {
         updateProject({ $0.iconFile = "icon.png" }, id: projectID)
     }
 
+    // MARK: - 自定义 Entitlements
+
+    /// 导入 plist / JSON 字典作为项目自定义 Entitlements。
+    /// 限制 ≤ 1 MB，保存为 XML plist 到项目目录，签名时仅合并到主 App（身份字段仍由描述文件决定）。
+    func importEntitlements(projectID: UUID, from url: URL) throws -> Int {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        let data = try Data(contentsOf: url)
+        guard data.count <= 1024 * 1024 else {
+            throw SIError.message("Entitlements 文件不能超过 1 MB")
+        }
+        let raw: Any
+        if let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) {
+            raw = plist
+        } else if let json = try? JSONSerialization.jsonObject(with: data) {
+            raw = json
+        } else {
+            throw SIError.message("Entitlements 应为 plist 或 JSON 字典")
+        }
+        guard let dict = raw as? [String: Any], !dict.isEmpty else {
+            throw SIError.message("Entitlements 需为非空字典")
+        }
+        // 统一转成 XML plist，避免 JSON 数值类型在签名阶段无法序列化。
+        let normalized = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+        let fm = FileManager.default
+        try fm.createDirectory(at: SIPaths.projectDir(projectID), withIntermediateDirectories: true)
+        try normalized.write(to: SIPaths.customEntitlements(projectID), options: .atomic)
+        updateProject({ $0.customEntitlementsName = url.lastPathComponent }, id: projectID)
+        return dict.count
+    }
+
+    /// 清除项目自定义 Entitlements。
+    func clearEntitlements(projectID: UUID) {
+        try? FileManager.default.removeItem(at: SIPaths.customEntitlements(projectID))
+        updateProject({ $0.customEntitlementsName = nil }, id: projectID)
+    }
+
     func deleteDylibFile(_ fileName: String) {
         try? FileManager.default.removeItem(at: SIPaths.dylib(fileName))
         // 清掉所有项目里指向它的引用

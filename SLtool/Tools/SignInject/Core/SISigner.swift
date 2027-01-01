@@ -124,10 +124,12 @@ final class SISigner: ObservableObject {
 
         // 2. 改配置（包名使用签名方案解析出的 targetBundleID，含对齐后的包名）
         advance(.configure, "改写应用配置…")
-        try Self.applyConfiguration(project, bundleID: targetBundleID, appURL: appURL)
+        let configNotes = try Self.applyConfiguration(project, bundleID: targetBundleID, appURL: appURL)
+        for note in configNotes { log(.injector, note) }
 
         if project.removeExtensions {
             try Self.stripExtensions(in: appURL)
+            log(.injector, "已移除所有扩展（PlugIns）")
         }
 
         // 3. 注入 dylib
@@ -143,6 +145,12 @@ final class SISigner: ObservableObject {
         if project.dylibs.isEmpty || activeDylibs.isEmpty {
             log(.injector, "没有启用的插件，跳过注入")
         }
+        // 修复文件导入：注入独立的 FileImportFix dylib，强制文件选择器走复制模式。
+        if project.fixFileImport {
+            advance(.inject, "注入 FileImportFix（修复文件导入）…")
+            try Self.installFileImportFix(appURL: appURL)
+            log(.injector, "已注入 FileImportFix")
+        }
 
         // 4. 签名。
         if !noSign {
@@ -152,7 +160,10 @@ final class SISigner: ObservableObject {
                 guard let plan = importedPlan else {
                     throw SIError.message("缺少签名方案，请重试")
                 }
-                try await signWithImported(plan: plan, workspace: workspace, appURL: appURL)
+                let (customEntitlements, entitlementsNote) = Self.loadCustomEntitlements(project: project)
+                if let entitlementsNote { log(.signer, entitlementsNote) }
+                try await signWithImported(plan: plan, workspace: workspace, project: project,
+                                           customEntitlements: customEntitlements, appURL: appURL)
             case .sltool:
                 try await SISltoolFallback.sign(appURL: appURL, project: project)
             }
@@ -170,13 +181,21 @@ final class SISigner: ObservableObject {
             Self.stripSignature(in: appURL)
         }
 
+        // 移除 Embedded：不保留 embedded.mobileprovision（TrollStore / 越狱环境常用）。
+        if project.removeEmbedded {
+            Self.removeEmbeddedProfiles(in: appURL)
+            log(.signer, "已移除 embedded.mobileprovision（不嵌入描述文件）")
+        }
+
         // 5. 打包。实际格式以 effectiveExportFormat 为准（configOnlyNoSign 强制 .ipa）
         let format: SIExportFormat = project.effectiveExportFormat
         advance(.package, format == .tipa ? "打包 TIPA…" : "打包 IPA…")
         let output = SIPaths.output(for: project)
         if fm.fileExists(atPath: output.path) { try fm.removeItem(at: output) }
+        let zipLevel = Self.compressionLevel(for: project.compressionLevel)
+        log(.ipa, "压缩级别 \(project.compressionLevel.title)")
         try await Task.detached(priority: .userInitiated) {
-            try fm.zipItem(at: unpacked, to: output, shouldKeepParent: false)
+            try fm.zipDirectory(at: unpacked, to: output, compressionLevel: zipLevel)
         }.value
         let outSize = (try? output.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         guard outSize > 0 else {
@@ -217,7 +236,11 @@ final class SISigner: ObservableObject {
 
     // MARK: - 独立证书签名
 
-    private func signWithImported(plan: SISigningPlan, workspace: SIWorkspace, appURL: URL) async throws {
+    private func signWithImported(plan: SISigningPlan,
+                                  workspace: SIWorkspace,
+                                  project: SIProject,
+                                  customEntitlements: [String: any Sendable]?,
+                                  appURL: URL) async throws {
         let cert = plan.cert
         let profileRecord = plan.profile
         let bundleID = plan.bundleID
@@ -326,8 +349,17 @@ final class SISigner: ObservableObject {
         // com.apple.developer.team-identifier），type 不参与签名，取 organization 即可。
         let team = Team(identifier: cert.teamID, name: cert.teamName, type: .organization, account: nil)
         let signer = AppBundleSigner(team: team, keyStore: keyStore)
+        if let customEntitlements, !customEntitlements.isEmpty {
+            log(.signer, "合并自定义 Entitlements \(customEntitlements.count) 项（身份字段由描述文件决定）")
+        }
+        if project.removeEmbedded {
+            log(.signer, "不写入 embedded.mobileprovision")
+        }
         do {
-            try await signer.signApp(at: appURL, provisioningProfiles: signingProfiles)
+            try await signer.signApp(at: appURL,
+                                     provisioningProfiles: signingProfiles,
+                                     customEntitlements: customEntitlements,
+                                     embedProvisioningProfile: !project.removeEmbedded)
         } catch {
             throw SIError.message("代码签名失败：\(error.localizedDescription)")
         }
@@ -353,7 +385,9 @@ final class SISigner: ObservableObject {
 
     // MARK: - 配置改写
 
-    private static func applyConfiguration(_ project: SIProject, bundleID: String, appURL: URL) throws {
+    @discardableResult
+    private static func applyConfiguration(_ project: SIProject, bundleID: String, appURL: URL) throws -> [String] {
+        var notes: [String] = []
         let plistURL = appURL.appendingPathComponent("Info.plist")
         guard let data = try? Data(contentsOf: plistURL),
               var info = (try? PropertyListSerialization.propertyList(from: data, format: nil)) as? [String: Any] else {
@@ -381,6 +415,7 @@ final class SISigner: ObservableObject {
         if project.enableFileAccess {
             info["UIFileSharingEnabled"] = true
             info["LSSupportsOpeningDocumentsInPlace"] = true
+            notes.append("已开启文件访问")
         } else {
             info.removeValue(forKey: "UIFileSharingEnabled")
             info.removeValue(forKey: "LSSupportsOpeningDocumentsInPlace")
@@ -389,23 +424,35 @@ final class SISigner: ObservableObject {
         // 移除应用跳转：删掉 CFBundleURLTypes，避免自签 App 抢占已装应用的 URL Scheme
         if project.removeURLSchemes {
             info.removeValue(forKey: "CFBundleURLTypes")
+            notes.append("已移除 URL Scheme 配置")
         }
 
         // 修复深色图标：禁掉 iOS 18 的图标自动深色/浅色变体切换
         if project.fixDarkIcon {
             info["UIDesignRequiresCompatibility"] = true
+            notes.append("已开启深色图标兼容声明")
+        }
+
+        // 修复白色图标：重写图标引用为包内真实图片，去掉对 Assets.car 图标名的依赖
+        if project.fixWhiteIcon, let note = fixWhiteIcon(in: appURL, info: &info) {
+            notes.append(note)
         }
 
         // 游戏模式声明
         switch project.gameMode {
         case .keep: break
-        case .on: info["GCSupportsGameMode"] = true
-        case .off: info["GCSupportsGameMode"] = false
+        case .on:
+            info["GCSupportsGameMode"] = true
+            notes.append("已声明游戏模式：开启")
+        case .off:
+            info["GCSupportsGameMode"] = false
+            notes.append("已声明游戏模式：关闭")
         }
 
         // 最低系统版本：仅当用户指定时覆盖
         if !project.minOSVersion.isEmpty {
             info["MinimumOSVersion"] = project.minOSVersion
+            notes.append("最低系统版本 \(project.minOSVersion)")
         }
 
         let out = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
@@ -417,23 +464,138 @@ final class SISigner: ObservableObject {
         }
 
         // 移除 Watch：删除 Watch App 与 WatchPlaceholder 目录
-        if project.removeWatch {
-            Self.removeWatch(in: appURL)
+        if project.removeWatch, removeWatch(in: appURL) {
+            notes.append("已移除 Watch 内容")
         }
+        return notes
     }
 
-    /// 删除 Watch 相关目录。iOS 主 App 里的 Watch 内容通常是：
-    /// - Watch/          （Watch App 的二进制与资源）
-    /// - WatchPlaceholder/ （仅占位，无实体 Watch App 时用）
-    /// 删掉不影响主 App 启动，反而能省体积、避免 Watch 配对校验。
-    private static func removeWatch(in appURL: URL) {
+    /// 修复白色图标：桌面图标变白通常是因为重签后系统按 CFBundleIconName 去 Assets.car
+    /// 找图标失败。这里把图标引用改写成包内实际存在的图片文件名（去掉 @2x/@3x 与扩展名），
+    /// 同时清掉 CFBundleIconName，让系统直接读包内 PNG。
+    private static func fixWhiteIcon(in appURL: URL, info: inout [String: Any]) -> String? {
         let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(at: appURL,
+                                                        includingPropertiesForKeys: [.isRegularFileKey],
+                                                        options: [.skipsHiddenFiles]) else { return nil }
+        let imageExts: Set<String> = ["png", "jpg", "jpeg"]
+        var iconBases: [String] = []
+        var otherBases: [String] = []
+        for url in entries where imageExts.contains(url.pathExtension.lowercased()) {
+            let raw = url.deletingPathExtension().lastPathComponent
+            let base = raw
+                .replacingOccurrences(of: "@2x", with: "")
+                .replacingOccurrences(of: "@3x", with: "")
+            let lower = base.lowercased()
+            if lower.contains("appicon") || lower.hasPrefix("icon") || lower.contains("icon") {
+                iconBases.append(base)
+            } else {
+                otherBases.append(base)
+            }
+        }
+        var bases = Array(Set(iconBases)).sorted()
+        if bases.isEmpty { bases = Array(Set(otherBases)).sorted() }
+        guard !bases.isEmpty else { return nil }
+
+        info["CFBundleIconFiles"] = bases
+        info.removeValue(forKey: "CFBundleIconName")
+        for key in ["CFBundleIcons", "CFBundleIcons~ipad"] {
+            if var icons = info[key] as? [String: Any] {
+                if var primary = icons["CFBundlePrimaryIcon"] as? [String: Any] {
+                    primary["CFBundleIconFiles"] = bases
+                    primary.removeValue(forKey: "CFBundleIconName")
+                    icons["CFBundlePrimaryIcon"] = primary
+                } else {
+                    icons["CFBundlePrimaryIcon"] = ["CFBundleIconFiles": bases]
+                }
+                info[key] = icons
+            }
+        }
+        return "已修复白色图标（重写 \(bases.count) 个图标引用）"
+    }
+
+    /// 删除 Watch 相关目录。返回是否真的删了东西。
+    @discardableResult
+    private static func removeWatch(in appURL: URL) -> Bool {
+        let fm = FileManager.default
+        var removed = false
         for name in ["Watch", "WatchPlaceholder"] {
             let dir = appURL.appendingPathComponent(name, isDirectory: true)
             if fm.fileExists(atPath: dir.path) {
                 try? fm.removeItem(at: dir)
+                removed = true
                 LogStore.shared.info("[SignInject] 已移除 \(name) 目录")
             }
+        }
+        return removed
+    }
+
+    /// 读取项目自定义 entitlements（plist 字典）。返回 (字典, 说明文字)。
+    private static func loadCustomEntitlements(project: SIProject) -> ([String: any Sendable]?, String?) {
+        let url = SIPaths.customEntitlements(project.id)
+        guard FileManager.default.fileExists(atPath: url.path) else { return (nil, nil) }
+        guard let data = try? Data(contentsOf: url),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil),
+              let dict = plist as? [String: Any],
+              !dict.isEmpty else {
+            return (nil, "提示：自定义 Entitlements 文件无法读取或为空，已跳过")
+        }
+        // plist 的值类型（String / NSNumber / Array / Dictionary / Data / Date）都满足 Sendable，
+        // 这里逐个校验，取不出的键直接跳过，避免把非法对象传给签名器。
+        let sendable = dict.compactMapValues { $0 as? any Sendable }
+        guard !sendable.isEmpty else {
+            return (nil, "提示：自定义 Entitlements 含不支持的值类型，已跳过")
+        }
+        return (sendable, "读取自定义 Entitlements \(sendable.count) 项（\(project.customEntitlementsName ?? url.lastPathComponent)）")
+    }
+
+    /// 不嵌入描述文件：删除主 App 与 PlugIns 下各 appex 的 embedded.mobileprovision。
+    private static func removeEmbeddedProfiles(in appURL: URL) {
+        let fm = FileManager.default
+        var bundles: [URL] = [appURL]
+        let plugins = appURL.appendingPathComponent("PlugIns", isDirectory: true)
+        if let entries = try? fm.contentsOfDirectory(at: plugins, includingPropertiesForKeys: nil) {
+            bundles.append(contentsOf: entries.filter { $0.pathExtension.lowercased() == "appex" })
+        }
+        for bundle in bundles {
+            let embedded = bundle.appendingPathComponent("embedded.mobileprovision")
+            if fm.fileExists(atPath: embedded.path) { try? fm.removeItem(at: embedded) }
+        }
+    }
+
+    /// 修复文件导入：把内置 SIFileImportFix.dylib 复制进 Frameworks 并注入主程序。
+    private static func installFileImportFix(appURL: URL) throws {
+        guard let dylib = SIPaths.bundledFileImportFix,
+              FileManager.default.fileExists(atPath: dylib.path) else {
+            throw SIError.message("当前安装包不含 FileImportFix。请用带 FileImportFix 的最新版重试，或关闭「修复文件导入」")
+        }
+        let fm = FileManager.default
+        let frameworks = appURL.appendingPathComponent("Frameworks", isDirectory: true)
+        try fm.createDirectory(at: frameworks, withIntermediateDirectories: true)
+        let dst = frameworks.appendingPathComponent("SIFileImportFix.dylib")
+        if fm.fileExists(atPath: dst.path) { try fm.removeItem(at: dst) }
+        try fm.copyItem(at: dylib, to: dst)
+        guard let exec = mainExecutable(appURL: appURL) else {
+            throw SIError.message("找不到主程序可执行文件，无法注入 FileImportFix")
+        }
+        var errBuf = [CChar](repeating: 0, count: 512)
+        let rc = "@executable_path/Frameworks/SIFileImportFix.dylib".withCString { lp in
+            exec.path.withCString { p in
+                si_inject_dylib(p, lp, 0, &errBuf, Int32(errBuf.count))
+            }
+        }
+        if rc < 0 {
+            let msg = String(cString: errBuf)
+            throw SIError.message("注入 FileImportFix 失败：\(msg.isEmpty ? "代码 \(rc)" : msg)")
+        }
+    }
+
+    /// 压缩级别映射到 SideSign 的 libdeflate 压缩等级（1 / 6 / 9）。
+    private static func compressionLevel(for level: SICompressionLevel) -> FileManager.CompressionLevel {
+        switch level {
+        case .fast: return .fastest
+        case .balanced: return .standard
+        case .best: return .maximum
         }
     }
 

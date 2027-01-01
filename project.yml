@@ -60,6 +60,10 @@ targets:
         excludes:
           - "Resources/Info.plist"
           - "Resources/SLtool.entitlements"
+          # SignInject 的运行时 dylib（SILoader / SIFileImportFix）在 CI 里由
+          # clang 单独编译并打进 SLtool.app/Frameworks，不进主 App 二进制：
+          # 两者都有 constructor，编进宿主会在 SLtool 自己启动时执行 hook。
+          - "Tools/SignInject/Loader/**"
     settings:
       base:
         PRODUCT_NAME: SLtool

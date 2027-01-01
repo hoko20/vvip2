@@ -156,8 +156,8 @@ struct SISecondaryButton: View {
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 12)
-            .foregroundStyle(SIPalette.celadon)
-            .background(SIPalette.card, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
+            .foregroundStyle(SIPalette.celadonDeep)
+            .background(SIPalette.celadonSoft, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 13, style: .continuous)
                     .stroke(SIPalette.celadonLine, lineWidth: 1)
@@ -165,6 +165,42 @@ struct SISecondaryButton: View {
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
+    }
+}
+
+/// LCSign 风格分段选择器：浅色胶囊轨道 + 白色选中胶囊（导出格式 / 压缩级别等）。
+struct SISegmentedPicker<Option: Hashable>: View {
+    let options: [Option]
+    @Binding var selection: Option
+    var title: (Option) -> String
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(options, id: \.self) { option in
+                let selected = option == selection
+                Button {
+                    withAnimation(.easeInOut(duration: 0.15)) { selection = option }
+                } label: {
+                    Text(title(option))
+                        .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
+                        .foregroundStyle(selected ? SIPalette.celadonDeep : SIPalette.secondary)
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 6)
+                        .background {
+                            if selected {
+                                Capsule().fill(SIPalette.card)
+                                    .shadow(color: SIPalette.ink.opacity(0.08), radius: 3, x: 0, y: 1)
+                            }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(SIPalette.fill, in: Capsule())
+        .overlay(Capsule().stroke(SIPalette.hairline, lineWidth: 0.6))
     }
 }
 

@@ -85,6 +85,11 @@ struct SISignProcessView: View {
         do {
             _ = try await signer.sign(project: project, workspace: workspace)
             runResult = .success
+            // 底部按钮语义为「签名并安装」：普通 IPA 签名完成后自动尝试安装；
+            // TIPA / 仅改配置（未签名）不安装。安装失败时仍保留结果页的「安装」按钮供重试。
+            if project.effectiveExportFormat == .ipa && !project.configOnlyNoSign {
+                await performInstall()
+            }
         } catch {
             runResult = .failure(Self.friendly(error))
         }
@@ -243,16 +248,19 @@ struct SISignProcessView: View {
     }
 
     private func install() {
+        guard !installing else { return }
+        Task { await performInstall() }
+    }
+
+    private func performInstall() async {
         guard let url = outputURL, !installing else { return }
         installing = true
-        Task {
-            do {
-                try await signer.installIPA(url, bundleID: (liveProject ?? project).effectiveBundleID)
-                withAnimation { toast = "已发送安装到设备" }
-            } catch {
-                signer.errorText = error.localizedDescription
-            }
-            installing = false
+        defer { installing = false }
+        do {
+            try await signer.installIPA(url, bundleID: (liveProject ?? project).effectiveBundleID)
+            withAnimation { toast = "已发送安装到设备" }
+        } catch {
+            signer.errorText = error.localizedDescription
         }
     }
 

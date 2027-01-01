@@ -60,10 +60,28 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
         self.keyStore = keyStore
     }
 
-    public func signApp(at appURL: URL, provisioningProfiles profiles: [ProvisioningProfile], progress: Progress? = nil) async throws
+    public func signApp(at appURL: URL, provisioningProfiles profiles: [ProvisioningProfile], progress: Progress? = nil) async throws {
+        try await signApp(at: appURL,
+                          provisioningProfiles: profiles,
+                          customEntitlements: nil,
+                          embedProvisioningProfile: true,
+                          progress: progress)
+    }
+
+    /// 扩展入口：
+    /// - 多描述文件按「精确 > 最长通配 > 主描述文件回退（告警）」打分选择；
+    /// - 通配描述文件的 application-identifier 展开为 TEAMID.<bundleID>；
+    /// - 显式 App ID 与 Bundle ID 不一致时直接报错；
+    /// - 支持主 App 自定义 entitlements（不覆盖身份类字段）；
+    /// - embedProvisioningProfile=false 时不写入 embedded.mobileprovision（TrollStore / 无描述文件场景）。
+    public func signApp(at appURL: URL,
+                        provisioningProfiles profiles: [ProvisioningProfile],
+                        customEntitlements: [String: any Sendable]?,
+                        embedProvisioningProfile: Bool,
+                        progress: Progress? = nil) async throws
     {
         debugLog("[SideSign] AppBundleSigner.signApp called")
-        verboseLog("[SideSign] URL: \(appURL.path), Profiles: \(profiles.map { "\($0.name) (\($0.bundleIdentifier))" })")
+        verboseLog("[SideSign] URL: \(appURL.path), Profiles: \(profiles.map { "\($0.name) (\($0.bundleIdentifier))" }), embedProfile: \(embedProvisioningProfile), customEntitlements: \(customEntitlements?.count ?? 0)")
 
         guard let appBundle = AppBundle(fileURL: appURL) else {
             debugLog("[SideSign] AppBundleSigner.signApp error: Failed to parse AppBundle")
@@ -74,30 +92,30 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
         debugLog("[SideSign] AppBundleSigner.signApp started")
         verboseLog("[SideSign] BundleID: \(appBundle.bundleIdentifier)")
 
-        func profile(for app: AppBundle) -> ProvisioningProfile? {
+        /// 多描述文件打分：精确 = 1000000 + 长度，通配按前缀长度，最长前缀优先；
+        /// 都不匹配返回 -1（由调用方回退到主描述文件并明确告警）。
+        func resolveProfile(for app: AppBundle) -> ProvisioningProfile? {
             let bundleID = app.bundleIdentifier
-            // 1. 精确匹配优先
-            if let exact = profiles.first(where: { $0.bundleIdentifier == bundleID }) {
-                return exact
+            let scored = profiles.map { ($0, Self.profileMatchScore($0, bundleID: bundleID)) }
+            if let best = scored.filter({ $0.1 >= 0 }).max(by: { $0.1 < $1.1 }) {
+                let kind = best.1 >= 1_000_000 ? "exact" : "wildcard"
+                verboseLog("[SideSign] Profile match for '\(bundleID)': \(best.0.name) (\(best.0.bundleIdentifier)) score=\(best.1) [\(kind)]")
+                return best.0
             }
-            // 2. 通配描述文件：com.xxx.* 覆盖其前缀下的主 App 与扩展，取前缀最长（最具体）的一份
-            let wildcardMatches = profiles.filter { p in
-                guard p.bundleIdentifier.hasSuffix("*") else { return false }
-                return bundleID.hasPrefix(String(p.bundleIdentifier.dropLast()))
+            if let fallback = profiles.first {
+                verboseLog("[SideSign] WARNING: No provisioning profile matches Bundle ID '\(bundleID)'; falling back to main profile '\(fallback.name)' (\(fallback.bundleIdentifier)). The signed app may fail to install.")
+                debugLog("[SideSign] Profile fallback for '\(bundleID)' -> '\(fallback.bundleIdentifier)'")
+                return fallback
             }
-            if let best = wildcardMatches.max(by: { $0.bundleIdentifier.count < $1.bundleIdentifier.count }) {
-                return best
-            }
-            // 3. 兜底：沿用第一份（兼容旧调用方只传一份 profile 的行为）
-            return profiles.first
+            return nil
         }
 
         var entitlementsByURL: [URL: String] = [:]
 
-        func prepare(_ app: AppBundle) throws {
+        func prepare(_ app: AppBundle, applyCustomEntitlements: Bool) throws {
             verboseLog("[SideSign] AppBundleSigner.prepare started for: \(app.bundleIdentifier)")
 
-            guard let matchedProfile = profile(for: app) else {
+            guard let matchedProfile = resolveProfile(for: app) else {
                 debugLog("[SideSign] AppBundleSigner.prepare error: Missing provisioning profile")
                 verboseLog("[SideSign] BundleID: \(app.bundleIdentifier)")
                 throw SignerError.missingProvisioningProfile(bundleIdentifier: app.bundleIdentifier)
@@ -127,10 +145,55 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
                     }
                 } else if key != "application-identifier"               &&
                           key != "com.apple.developer.team-identifier"  &&
-                          key != "get-task-allow" 
+                          key != "get-task-allow"
                 {
                     filteredEntitlements.removeValue(forKey: key)
                 }
+            }
+
+            // application-identifier：通配描述文件展开为 TEAMID.<bundleID>；
+            // 显式 App ID 必须与 TEAMID.<bundleID> 完全一致，否则签名产物装机校验必然失败。
+            let teamID = matchedProfile.teamIdentifier
+            let expectedAppID = "\(teamID).\(app.bundleIdentifier)"
+
+            func resolveAppID(_ raw: String) throws -> String {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.contains("*") {
+                    let prefix: String
+                    if trimmed == "*" {
+                        prefix = ""
+                    } else if trimmed.hasSuffix("*") {
+                        prefix = String(trimmed.dropLast())
+                    } else if let star = trimmed.firstIndex(of: "*") {
+                        prefix = String(trimmed[..<star])
+                    } else {
+                        prefix = trimmed
+                    }
+                    if trimmed == "*" || expectedAppID.hasPrefix(prefix) {
+                        verboseLog("[SideSign] application-identifier: \(trimmed) <- wildcard profile, expanded to \(expectedAppID)")
+                        return expectedAppID
+                    }
+                    verboseLog("[SideSign] WARNING: wildcard application-identifier '\(trimmed)' does not cover '\(expectedAppID)'; left as-is")
+                    return trimmed
+                }
+                guard trimmed == expectedAppID else {
+                    throw SignerError.invalidApp(cause: "Provisioning profile '\(matchedProfile.name)' has application-identifier '\(trimmed)', but the app requires '\(expectedAppID)'. Use a profile whose App ID matches Bundle ID '\(app.bundleIdentifier)' or a wildcard profile.")
+                }
+                return trimmed
+            }
+
+            for key in ["application-identifier", "com.apple.application-identifier"] {
+                if let raw = filteredEntitlements[key] as? String {
+                    filteredEntitlements[key] = try resolveAppID(raw)
+                }
+            }
+
+            // 自定义 entitlements 只合并到主 App，且不覆盖由描述文件决定的身份字段。
+            if applyCustomEntitlements, let custom = customEntitlements {
+                for (key, value) in custom where !Self.protectedEntitlementKeys.contains(key) {
+                    filteredEntitlements[key] = value
+                }
+                verboseLog("[SideSign] Merged custom entitlements for \(app.bundleIdentifier): \(custom.keys.sorted())")
             }
 
             verboseLog("[SideSign] Filtered entitlements for signing: \(filteredEntitlements)")
@@ -150,16 +213,23 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
             entitlementsByURL[app.fileURL.resolvingSymlinksInPath()] = string
 
             let profileURL = app.fileURL.appendingPathComponent("embedded.mobileprovision")
-            verboseLog("[SideSign] Writing mobileprovision to: \(profileURL.path)")
-            try matchedProfile.data.write(to: profileURL)
+            if embedProvisioningProfile {
+                verboseLog("[SideSign] Writing mobileprovision to: \(profileURL.path)")
+                try matchedProfile.data.write(to: profileURL)
+            } else {
+                if FileManager.default.fileExists(atPath: profileURL.path) {
+                    try? FileManager.default.removeItem(at: profileURL)
+                }
+                verboseLog("[SideSign] Skipping embedded.mobileprovision for \(app.bundleIdentifier) (removeEmbedded enabled)")
+            }
         }
 
         do {
-            try prepare(appBundle)
+            try prepare(appBundle, applyCustomEntitlements: true)
 
             for ext in appBundle.appExtensions {
                 verboseLog("[SideSign] Found app extension: \(ext.bundleIdentifier) at \(ext.fileURL.path)")
-                try prepare(ext)
+                try prepare(ext, applyCustomEntitlements: false)
             }
 
             let keyData = try keyStore.exportP12()
@@ -231,4 +301,27 @@ public struct AppBundleSigner: CodeSignerAPI, Sendable {
             throw error
         }
     }
+
+    /// 描述文件匹配打分（与 LCSign 的匹配策略一致）：
+    /// 精确相等 = 1000000 + Bundle ID 长度；通配 `prefix*` = 前缀长度；不匹配 = -1。
+    static func profileMatchScore(_ profile: ProvisioningProfile, bundleID: String) -> Int {
+        let pattern = profile.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bid = bundleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pattern.isEmpty, !bid.isEmpty else { return -1 }
+        if pattern == bid { return 1_000_000 + bid.count }
+        if pattern.hasSuffix("*") {
+            let prefix = String(pattern.dropLast())
+            if prefix.isEmpty { return 0 }
+            if bid.hasPrefix(prefix) { return prefix.count }
+        }
+        return -1
+    }
+
+    /// 自定义 entitlements 不能覆盖的身份字段（由 Team ID + 描述文件决定）。
+    private static let protectedEntitlementKeys: Set<String> = [
+        "application-identifier",
+        "com.apple.application-identifier",
+        "com.apple.developer.team-identifier",
+        "get-task-allow"
+    ]
 }

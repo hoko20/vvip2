@@ -189,7 +189,20 @@ jobs:
             -o build/loader/SILoader.dylib \
             SLtool/Tools/SignInject/Loader/SILoader.m
           echo "已编译 LoadControl loader: $(du -h build/loader/SILoader.dylib | cut -f1)"
-          file build/loader/SILoader.dylib
+          file build/loader/SILoader.dylib || true
+
+          # 文件导入修复（修复文件导入开关）：注入目标 App 主程序，强制文件选择器走复制模式。
+          xcrun -sdk iphoneos clang \
+            -arch arm64 \
+            -fobjc-arc \
+            -dynamiclib \
+            -isysroot "$SDK" \
+            -miphoneos-version-min=16.0 \
+            -framework Foundation \
+            -framework UIKit \
+            -o build/loader/SIFileImportFix.dylib \
+            SLtool/Tools/SignInject/Loader/SIFileImportFix.m
+          echo "已编译 FileImportFix: $(du -h build/loader/SIFileImportFix.dylib | cut -f1)"
 
       # 确认 scheme 里到底有哪些 target、产物里有没有 LiveProcess 可执行文件。
       # log 被上面的 grep 过滤过，看不到编译明细，这一步把关键信息打全。
@@ -311,6 +324,15 @@ jobs:
             echo "已嵌入 LoadControl loader: $(du -h "$LOADER_BIN" | cut -f1)"
           else
             echo "WARN: 未找到 SILoader.dylib，LoadControl 模式将不可用（经典注入不受影响）"
+          fi
+
+          FIX_BIN="build/loader/SIFileImportFix.dylib"
+          if [ -f "$FIX_BIN" ]; then
+            mkdir -p "Payload/SLtool.app/Frameworks"
+            cp "$FIX_BIN" "Payload/SLtool.app/Frameworks/SIFileImportFix.dylib"
+            echo "已嵌入 FileImportFix: $(du -h "$FIX_BIN" | cut -f1)"
+          else
+            echo "WARN: 未找到 SIFileImportFix.dylib，「修复文件导入」将不可用"
           fi
 
           # 必须先把 PlugIns 里的 appex 单独签一遍。
