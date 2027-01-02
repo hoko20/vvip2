@@ -2,6 +2,8 @@ import SwiftUI
 
 /// 签名过程页（对齐 LCSign「已完成」页）：实时展示结构化日志，
 /// 完成后提供分享 IPA / 安装到设备。由项目页「打包签名」拉起。
+/// 签名完成不自动安装：弹「签名完成 / 现在要安装吗？」确认框（稍后 / 立即安装），
+/// 与 LCSign 的 `_askInstall` 行为一致；关闭后仍可用底栏「分享」或「安装」。
 struct SISignProcessView: View {
     @ObservedObject var signer: SISigner
     @ObservedObject var workspace: SIWorkspace
@@ -11,6 +13,8 @@ struct SISignProcessView: View {
     @State private var toast: String?
     @State private var installing = false
     @State private var started = false
+    /// 签名完成后询问是否安装（对齐 LCSign `_askInstall`：不弹提示直接安装需设置里开 autoInstallAfterSign）
+    @State private var showInstallPrompt = false
     /// 本次任务的最终结果。用本地状态而非 signer.errorText / lastSignedAt：
     /// errorText 会被其它页面（项目页 toast 的自动清除）改写，lastSignedAt 是上一次成功的旧值，
     /// 两者都会让「失败页」在几秒后误翻成「已完成」。结果只由本次 start() 决定。
@@ -71,6 +75,12 @@ struct SISignProcessView: View {
                 }
             }
             .overlay(alignment: .top) { toastView }
+            .alert("签名完成", isPresented: $showInstallPrompt) {
+                Button("稍后", role: .cancel) {}
+                Button("立即安装") { install() }
+            } message: {
+                Text("现在要安装吗？\n关闭后仍可用下方「分享」或「安装」。")
+            }
             .task {
                 guard !started else { return }
                 started = true
@@ -85,10 +95,10 @@ struct SISignProcessView: View {
         do {
             _ = try await signer.sign(project: project, workspace: workspace)
             runResult = .success
-            // 底部按钮语义为「签名并安装」：普通 IPA 签名完成后自动尝试安装；
-            // TIPA / 仅改配置（未签名）不安装。安装失败时仍保留结果页的「安装」按钮供重试。
+            // 对齐 LCSign：签完不直接安装，先弹「签名完成 / 现在要安装吗？」（稍后 / 立即安装），
+            // 选了「稍后」仍可用底栏「分享」或「安装」；TIPA / 仅改配置（未签名）不询问。
             if project.effectiveExportFormat == .ipa && !project.configOnlyNoSign {
-                await performInstall()
+                showInstallPrompt = true
             }
         } catch {
             runResult = .failure(Self.friendly(error))

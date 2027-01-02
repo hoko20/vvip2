@@ -3,7 +3,7 @@ import UniformTypeIdentifiers
 
 /// 项目详情：LCSign 式单页长卡片流。
 /// 项目头 → 输出 → 已注入插件 → 签名证书 → 主二进制信息；
-/// 底栏「项目配置」点击弹出配置面板，「签名并安装」执行打包与安装（完成后在过程页安装）。
+/// 底栏「项目配置」点击后淡入弹出配置浮层（锚在按钮上方），「签名并安装」打包后在过程页确认是否安装。
 /// 所有控件都对应真实能力，不放假入口。
 struct SIProjectView: View {
     let projectID: UUID
@@ -34,8 +34,10 @@ struct SIProjectView: View {
     @State private var showClearPluginsAlert = false
     @State private var pluginSortAscending = true
     @State private var showAdvancedConfig = false
-    /// 项目配置弹层（对齐 LCSign：底栏「项目配置」点击弹出，不再内嵌在主页长流里）
+    /// 项目配置面板（对齐 LCSign：底栏「项目配置」点击后淡入弹出，锚在按钮上方，不再用系统 sheet）
     @State private var showConfigSheet = false
+    /// 面板下拉拖拽位移（LCSign `_configPanelDrag`）：向下拖过阈值即淡出关闭
+    @State private var configPanelDrag: CGFloat = 0
 
     // 编辑表单的临时值
     @State private var editName = ""
@@ -143,15 +145,33 @@ struct SIProjectView: View {
             .ignoresSafeArea()
         }
         .sheet(isPresented: $showEdit) { editSheet }
-        .sheet(isPresented: $showConfigSheet) {
-            if let project { configSheet(project) }
-        }
         .sheet(isPresented: $showProfilePicker) {
             DocumentPicker(types: [.data], asCopy: true) { url in
                 showProfilePicker = false
                 Task { await importProfileFromPicker(url) }
             }
             .ignoresSafeArea()
+        }
+        // 以下三个弹层原本挂在配置 sheet 内部；配置改为页面内浮层后必须回到根视图，
+        // 否则浮层里触发的 DocumentPicker / 说明 sheet / 输入 alert 无法弹出。
+        .sheet(isPresented: $showCrashInfo) { crashInfoSheet }
+        .sheet(isPresented: $showEntitlementsPicker) {
+            DocumentPicker(types: [.data], asCopy: true) { url in
+                showEntitlementsPicker = false
+                importEntitlements(url)
+            }
+            .ignoresSafeArea()
+        }
+        .alert("最低系统版本", isPresented: $showMinOSAlert) {
+            TextField("例如 15.0", text: $editMinOS)
+                .keyboardType(.decimalPad)
+            Button("取消", role: .cancel) {}
+            Button("确定") {
+                let v = editMinOS.trimmingCharacters(in: .whitespaces)
+                update { $0.minOSVersion = v }
+            }
+        } message: {
+            Text("填写应用声明的最低 iOS 版本。留空则保持原始值。")
         }
         .alert("清空插件", isPresented: $showClearPluginsAlert) {
             Button("取消", role: .cancel) {}
@@ -179,6 +199,7 @@ struct SIProjectView: View {
                 }
             }
         }
+        .overlay { configPanelOverlay }
         .overlay(alignment: .top) { toastView }
     }
 
@@ -543,56 +564,115 @@ struct SIProjectView: View {
         }
     }
 
-    // MARK: - 项目配置弹层（对齐 LCSign：底栏「项目配置」点击弹出）
+    // MARK: - 项目配置浮层（对齐 LCSign：_showConfigPanel + _configPanelDrag）
 
-    private func configSheet(_ project: SIProject) -> some View {
-        NavigationStack {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 14) {
-                    configCard(project)
+    /// LCSign 的配置面板不是系统 sheet，而是页面内浮层：点底栏「项目配置」后淡入弹出，
+    /// 面板底部带小箭头指向按钮（LC 用 `_anchorScreenY`/`_containerBottomY` 定位），
+    /// 支持点背景关闭、按住顶部横条下拉关闭（LC `_configPanelDrag`）。
+    private var configPanelOverlay: some View {
+        GeometryReader { geo in
+            ZStack(alignment: .bottomLeading) {
+                if showConfigSheet, let project {
+                    Rectangle()
+                        .fill(Color.black.opacity(configPanelBackdropOpacity))
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture { dismissConfigPanel() }
+                        .transition(.opacity)
+
+                    configPanel(project, maxHeight: min(640, geo.size.height * 0.76))
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 78)
+                        .offset(y: max(0, configPanelDrag))
+                        .scaleEffect(configPanelDrag > 0 ? max(0.94, 1 - configPanelDrag / 1800) : 1,
+                                     anchor: .bottomLeading)
+                        .transition(
+                            .asymmetric(
+                                insertion: .scale(scale: 0.90, anchor: .bottomLeading).combined(with: .opacity),
+                                removal: .scale(scale: 0.94, anchor: .bottomLeading).combined(with: .opacity)
+                            )
+                        )
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 10)
-                .padding(.bottom, 24)
             }
-            .background(SIPalette.paper.ignoresSafeArea())
-            .navigationTitle("项目配置")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("完成") { showConfigSheet = false }
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(SIPalette.celadon)
-                }
-            }
-            .sheet(isPresented: $showEntitlementsPicker) {
-                DocumentPicker(types: [.data], asCopy: true) { url in
-                    showEntitlementsPicker = false
-                    importEntitlements(url)
-                }
-                .ignoresSafeArea()
-            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
         }
-        .sheet(isPresented: $showCrashInfo) { crashInfoSheet }
-        .alert("最低系统版本", isPresented: $showMinOSAlert) {
-            TextField("例如 15.0", text: $editMinOS)
-                .keyboardType(.decimalPad)
-            Button("取消", role: .cancel) {}
-            Button("确定") {
-                let v = editMinOS.trimmingCharacters(in: .whitespaces)
-                update { $0.minOSVersion = v }
-            }
-        } message: {
-            Text("填写应用声明的最低 iOS 版本。留空则保持原始值。")
-        }
-        .presentationDetents([.large])
-        .presentationDragIndicator(.visible)
+        .allowsHitTesting(showConfigSheet)
     }
 
-    private func configCard(_ project: SIProject) -> some View {
-        SICard(padding: 15) {
-            VStack(alignment: .leading, spacing: 12) {
-                SISection(title: "功能开关")
+    private var configPanelBackdropOpacity: Double {
+        max(0.06, 0.26 - Double(max(0, configPanelDrag)) / 1400)
+    }
+
+    private func configPanel(_ project: SIProject, maxHeight: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            // 顶部抓取条：按住下拉即可关闭（不拦截面板内 ScrollView 的滚动手势）
+            Capsule()
+                .fill(SIPalette.tertiary.opacity(0.6))
+                .frame(width: 38, height: 4)
+                .padding(.top, 9)
+                .padding(.bottom, 3)
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
+                .gesture(configPanelDragGesture)
+
+            ScrollView(showsIndicators: false) {
+                configContent(project)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 9)
+                    .padding(.bottom, 22)
+            }
+        }
+        .frame(maxHeight: maxHeight)
+        .background(SIPalette.card, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .stroke(SIPalette.hairline, lineWidth: 0.8)
+        )
+        .overlay(alignment: .bottomLeading) {
+            // 小箭头指向底栏「项目配置」按钮（按钮中心距屏幕左缘约 68pt）
+            SIConfigPanelArrow()
+                .fill(SIPalette.card)
+                .frame(width: 20, height: 10)
+                .offset(x: 46, y: 9)
+        }
+        .shadow(color: SIPalette.ink.opacity(0.16), radius: 24, x: 0, y: 10)
+    }
+
+    private var configPanelDragGesture: some Gesture {
+        DragGesture(minimumDistance: 5)
+            .onChanged { value in
+                if value.translation.height > 0 {
+                    configPanelDrag = value.translation.height
+                }
+            }
+            .onEnded { value in
+                if value.translation.height > 80 || value.predictedEndTranslation.height > 220 {
+                    dismissConfigPanel()
+                } else {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.85)) {
+                        configPanelDrag = 0
+                    }
+                }
+            }
+    }
+
+    private func openConfigPanel() {
+        configPanelDrag = 0
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+            showConfigSheet = true
+        }
+    }
+
+    private func dismissConfigPanel() {
+        withAnimation(.easeOut(duration: 0.2)) {
+            showConfigSheet = false
+            configPanelDrag = 0
+        }
+    }
+
+    private func configContent(_ project: SIProject) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+                SISection(title: "项目配置")
 
                 // ---- 核心开关：两列磁贴，对齐 LCSign 项目配置网格 ----
                 LazyVGrid(columns: [
@@ -721,7 +801,6 @@ struct SIProjectView: View {
                     .buttonStyle(.plain)
                 }
             }
-        }
     }
 
     // MARK: - 配置磁贴
@@ -831,12 +910,10 @@ struct SIProjectView: View {
                 .pickerStyle(.segmented)
 
                 if project.signingSource == .imported {
-                    // 导入的证书：列表选择，首项「仅修改配置不签名」，其后自动匹配 + 证书列表
+                    // 导入的证书：列表选择，首项「仅修改配置不签名」，其后是证书列表。
+                    // 对齐 LCSign：不在证书下方展示描述文件卡片（LC 没有这块），
+                    // 描述文件由签名引擎按证书 + 包名自动匹配；缺失/不匹配会在预检弹窗里说明。
                     certList(project)
-                    // 描述文件状态 / 切换 / 缺失诊断：只在真正需要签名时展示
-                    if !project.configOnlyNoSign && project.effectiveExportFormat == .ipa {
-                        profileSection(project)
-                    }
                 } else {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 8) {
@@ -937,168 +1014,6 @@ struct SIProjectView: View {
         }
         .buttonStyle(.plain)
         .overlay(alignment: .bottom) { Rectangle().fill(SIPalette.hairline).frame(height: 0.6) }
-    }
-
-    // MARK: - 描述文件状态 / 选择
-
-    /// 描述文件区块：自动匹配结果、不可用原因、手动切换与导入入口。
-    /// 之前这部分完全隐藏在引擎里，用户导入 p12 后只能等打包失败才知道缺描述文件。
-    @ViewBuilder
-    private func profileSection(_ project: SIProject) -> some View {
-        if let cert = SISigningMatcher.resolveCertificate(project: project, index: workspace.index) {
-            profileCard(project: project, cert: cert)
-        } else {
-            HStack(spacing: 7) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(SIPalette.warning)
-                Text(workspace.index.certificates.isEmpty
-                     ? "还没有可用证书：请先导入带私钥的 .p12。"
-                     : "还没有选择签名证书：请在上方列表点选一张证书后再签名。")
-                    .font(.system(size: 11))
-                    .foregroundStyle(SIPalette.warning)
-                Spacer(minLength: 0)
-            }
-            .padding(11)
-            .background(SIPalette.fill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-        }
-    }
-
-    private func profileCard(project: SIProject, cert: SICertificate) -> some View {
-        let index = workspace.index
-        let bid = project.effectiveBundleID
-        let resolved = SISigningMatcher.resolveProfile(project: project, cert: cert, profiles: index.profiles)
-        let profile = resolved.profile
-        let ev = resolved.evaluation
-        let evals = SISigningMatcher.evaluations(cert: cert, profiles: index.profiles, bundleID: bid)
-
-        var statusColor = SIPalette.celadon
-        var statusIcon = "doc.text.fill"
-        var title = "描述文件"
-        var detail = ""
-        var warning: String? = nil
-        var warningIsDanger = false
-
-        if let profile, let ev {
-            if ev.isUsable {
-                title = profile.name
-                detail = SISigningMatcher.summary(profile) + (resolved.explicit ? " · 手动选择" : " · 自动匹配")
-                if ev.containsCertificate == nil {
-                    warning = "旧描述文件记录里没有证书列表，签名时会解析文件再校验是否包含当前证书。"
-                }
-            } else if ev.requiresBundleAlignment {
-                // 同团队、未过期、包含当前证书，只是 App ID 与项目包名不同：
-                // 签名器会自动把 App 包名对齐为描述文件 App ID，这里提前说明，不让用户误以为不可用。
-                let aligned = SISigningMatcher.alignedBundleID(profile: profile, current: bid)
-                statusColor = SIPalette.warning
-                statusIcon = "arrow.triangle.swap"
-                title = profile.name
-                detail = SISigningMatcher.summary(profile) + (resolved.explicit ? " · 手动选择" : " · 自动匹配")
-                warning = "描述文件 App ID 为 \(profile.bundleIdentifier)，与项目包名 \(bid) 不一致；签名时会自动把包名对齐为 \(aligned)，无需手动修改，打包完成后项目包名会同步更新。"
-            } else {
-                statusColor = SIPalette.danger
-                statusIcon = "exclamationmark.triangle.fill"
-                title = "\(profile.name)（不可用）"
-                detail = ev.issueText ?? "不可用"
-                warning = "所选描述文件不可用：请在「切换」里改用自动匹配，或重新导入匹配的描述文件。"
-                warningIsDanger = true
-            }
-        } else {
-            statusColor = SIPalette.warning
-            statusIcon = "exclamationmark.triangle.fill"
-            title = "未找到可用描述文件"
-            detail = index.profiles.isEmpty ? "证书库还没有 .mobileprovision" : "已有 \(index.profiles.count) 份，但没有可用于当前证书和包名 \(bid) 的"
-            var lines: [String] = []
-            if !index.profiles.isEmpty {
-                for item in evals.prefix(3) {
-                    if let issue = item.issueText {
-                        lines.append("• \(item.profile.name)：\(issue)")
-                    }
-                }
-            }
-            let tip = "点右上「切换」→「导入描述文件」，导入 Team \(cert.teamID) 且创建时勾选了当前证书的 mobileprovision；描述文件 App ID 与项目包名不同时签名器会自动对齐包名。"
-            lines.append(tip)
-            warning = lines.joined(separator: "\n")
-            warningIsDanger = true
-        }
-
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 8) {
-                Image(systemName: statusIcon)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(statusColor)
-                    .padding(.top, 1)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(title)
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(SIPalette.ink)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Text(detail)
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(SIPalette.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                Spacer(minLength: 4)
-                Menu {
-                    Button {
-                        update { $0.profileID = nil }
-                    } label: {
-                        Label(resolved.explicit ? "自动匹配（推荐）" : "当前：自动匹配",
-                              systemImage: resolved.explicit ? "wand.and.stars" : "checkmark")
-                    }
-                    if !evals.isEmpty {
-                        Divider()
-                        ForEach(evals) { item in
-                            Button {
-                                update { $0.profileID = item.profile.id }
-                            } label: {
-                                Label(profileMenuTitle(item),
-                                      systemImage: project.profileID == item.profile.id ? "checkmark" : (item.canSignWithAlignedBundle ? "doc.text" : "exclamationmark.triangle"))
-                            }
-                        }
-                    }
-                    Divider()
-                    Button { showProfilePicker = true } label: {
-                        Label("导入描述文件…", systemImage: "doc.badge.plus")
-                    }
-                    Button { navigateToCertificates = true } label: {
-                        Label("管理证书与描述文件", systemImage: "key.fill")
-                    }
-                } label: {
-                    Text("切换")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(SIPalette.celadon)
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(SIPalette.celadonSoft, in: Capsule())
-                }
-            }
-            if let warning {
-                Text(warning)
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(warningIsDanger ? SIPalette.danger : SIPalette.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
-            }
-        }
-        .padding(11)
-        .background(SIPalette.fill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-    }
-
-    private func profileMenuTitle(_ item: SIProfileEvaluation) -> String {
-        let name = item.profile.name
-        let bundle = item.profile.bundleIdentifier
-        if item.isUsable {
-            return "\(name) · \(bundle)"
-        }
-        if item.requiresBundleAlignment {
-            return "\(name) · \(bundle)（签名时对齐包名）"
-        }
-        if item.canSignWithAlignedBundle {
-            return "\(name) · \(bundle)"
-        }
-        return "\(name) · \(bundle)（\(item.issueText ?? "不可用")）"
     }
 
     // MARK: - 主二进制信息卡
@@ -1246,14 +1161,14 @@ struct SIProjectView: View {
     private func bottomBar(_ project: SIProject) -> some View {
         let isTipa = project.effectiveExportFormat == .tipa
         let configOnly = project.configOnlyNoSign
-        // 对齐 LCSign 底栏：左「项目配置」点击弹出配置面板，右主按钮「签名并安装」。
-        // 签名完成后过程页自动安装（IPA）；TIPA / 仅改配置只打包。
+        // 对齐 LCSign 底栏：左「项目配置」点击后淡入弹出配置浮层，右主按钮「签名并安装」。
+        // 签名完成后过程页先弹「签名完成 / 现在要安装吗？」确认（稍后 / 立即安装），不自动安装；TIPA / 仅改配置只打包。
         let title = isTipa ? "打包 TIPA" : (configOnly ? "仅修改配置（不签名）" : "签名并安装")
         let symbol = isTipa ? "shippingbox" : (configOnly ? "slider.horizontal.3" : "signature")
         return SIBottomBar {
             HStack(spacing: 10) {
                 Button {
-                    showConfigSheet = true
+                    openConfigPanel()
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: "slider.horizontal.3")
@@ -1498,5 +1413,16 @@ struct SIProjectView: View {
         let f = DateFormatter()
         f.dateFormat = "MM-dd HH:mm"
         return f.string(from: date)
+    }
+}
+/// 配置浮层底部指向「项目配置」按钮的小三角（LCSign 面板箭头）。
+private struct SIConfigPanelArrow: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.midX, y: rect.maxY))
+        path.closeSubpath()
+        return path
     }
 }
