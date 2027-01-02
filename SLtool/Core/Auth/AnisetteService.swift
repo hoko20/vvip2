@@ -198,6 +198,9 @@ final class AnisetteService {
     /// 不重新 provisioning（不清 blob），避免把后台续签变成「必须连上节点」。
     func discardRejected(scope: Scope) {
         forgetAnisette(scope: scope)
+        // 必须同时清掉 AnisetteDataManager 的远端 30 秒缓存：否则「换一份新指纹重试」
+        // 会从那里拿回同一份已被 Apple 拒绝的 OTP，白白再打一次认证请求。
+        manager.clearCache()
         LogStore.shared.warn("Anisette(\(scope.rawValue)) 认证被拒，已丢弃该指纹，下次将换新的一份")
     }
 
@@ -389,19 +392,25 @@ final class AnisetteService {
             throw SLToolError.message("本地 Anisette 库未就绪，请到 设置 → Anisette → 数据来源 导入库文件")
         }
 
-        // 预检放在重试循环外：网络到不了 Apple 就秒退，不做无意义的重试，也不进入挂起等待。
-        let reachable = try await Self.probeAppleReachability()
-        guard reachable else {
-            throw SLToolError.message("本地生成需要直连 Apple（gsa.apple.com），当前网络连不上。请检查网络/VPN，或到 设置 → Anisette → 数据来源 切回「远程节点」登录。")
-        }
-
         let headers = Self.makeHeaders(settings: settings)
         let identifier = deviceIdentifier
         var current = state
-        let blob = current.blobs[Self.localBlobKey].flatMap { Data(base64Encoded: $0) }
+        let storedBlob = current.blobs[Self.localBlobKey].flatMap { Data(base64Encoded: $0) }
+        // 只有需要重新 provisioning（没有本地 ADI blob）时才必须本机直连 Apple；
+        // 已有 blob 时本地库直接在本机算出 OTP，不依赖网络。之前的预检放在循环外无条件执行，
+        // 导致本地模式只要直连 Apple 不通就连「已有 blob 的日常续期」也一起被拦死。
+        var checkedAppleReachability = false
 
         for attempt in 0..<2 {
             if attempt > 0 { try? await Task.sleep(nanoseconds: 600_000_000) }
+            let existingBlob = attempt == 0 ? storedBlob : nil
+            if existingBlob == nil, !checkedAppleReachability {
+                checkedAppleReachability = true
+                let reachable = try await Self.probeAppleReachability()
+                guard reachable else {
+                    throw SLToolError.message("本地生成需要直连 Apple（gsa.apple.com），当前网络连不上。请检查网络/VPN，或到 设置 → Anisette → 数据来源 切回「远程节点」登录。")
+                }
+            }
             do {
                 // 硬超时竞速：到点立即抛错返回，不等待底层打不断的请求；
                 // 超时文案带 "timed out"，被 isTransientNetworkError 识别为可重试。
@@ -412,18 +421,19 @@ final class AnisetteService {
                     }
                 ) {
                     try await local.fetch(identifier: identifier,
-                                          existingAdiBlob: attempt == 0 ? blob : nil,
+                                          existingAdiBlob: existingBlob,
                                           headers: headers)
                 }
-                if let newBlob = result.newAdiBlob {
-                    current.blobs[Self.localBlobKey] = newBlob.base64EncodedString()
-                }
-                current.lastServer = "本地生成"
-                store.write(current, to: stateKey)
+                // 身份不一致先拒绝，再决定是否落盘：不能把登录时那台设备的 blob 覆盖成另一台设备的身份。
                 if let reference, !Self.sameDeviceIdentity(result.data, reference) {
                     LogStore.shared.warn("本地 Anisette 的设备身份与登录时不一致（登录用的是远程节点？），拒绝用于续期")
                     throw IdentityMismatch(message: Self.identityMismatchMessage())
                 }
+                if let newBlob = result.newAdiBlob {
+                    current.blobs[Self.localBlobKey] = newBlob.base64EncodedString()
+                }
+                current.lastServer = Self.localServerName
+                store.write(current, to: stateKey)
                 rememberAnisette(result.data, identity: identity, scope: scope)
                 LogStore.shared.info("Anisette 本地生成成功（未走远程节点）")
                 return result.data
@@ -432,7 +442,7 @@ final class AnisetteService {
                 if error is IdentityMismatch { throw error }
                 if error is CancellationError || Task.isCancelled { throw error }
                 // ADI 失效：清掉本地 blob 空手重试一次（与远程分支同策略）。
-                if Self.isReprovisionError(error), blob != nil, attempt == 0 {
+                if Self.isReprovisionError(error), existingBlob != nil, attempt == 0 {
                     LogStore.shared.warn("本地 Anisette 的 ADI 已失效，正在重置并重新配置")
                     current.blobs.removeValue(forKey: Self.localBlobKey)
                     store.write(current, to: stateKey)
@@ -449,6 +459,9 @@ final class AnisetteService {
         }
         throw SLToolError.message("本地 Anisette 生成失败")
     }
+
+    /// 本地生成模式写入 `lastServer` 的标记值，用于区分远程节点地址。
+    static let localServerName = "本地生成"
 
     private func fetchRemote(identity: String, scope: Scope, settings: Settings, reference: AnisetteData? = nil) async throws -> AnisetteData {
         let addresses = await resolveAddresses(settings: settings)
@@ -614,6 +627,12 @@ final class AnisetteService {
             let result = try await fetchForTest(server: server, url: url, settings: settings)
             if let newBlob = result.newAdiBlob {
                 var current = state
+                // 归一化后相同的旧键一并移除，避免同一节点留下两份 ADI 互相打架
+                let target = Self.normalizedAddress(server.address)
+                let staleKeys = current.blobs.keys.filter {
+                    $0 != server.address && Self.normalizedAddress($0) == target
+                }
+                for key in staleKeys { current.blobs.removeValue(forKey: key) }
                 current.blobs[server.address] = newBlob.base64EncodedString()
                 store.write(current, to: stateKey)
             }
@@ -634,6 +653,9 @@ final class AnisetteService {
                               settings: Settings) async throws -> (data: AnisetteData, newAdiBlob: Data?) {
         let identifier = deviceIdentifier
         let headers = Self.makeHeaders(settings: settings)
+        // 检测必须真的打到节点：AnisetteDataManager 有 30 秒远端缓存，刚登录/续期过时
+        // 直接复用它会让「检测」在节点已经挂掉的情况下仍然显示「可用」。
+        manager.clearCache()
 
         if let blob = storedBlob(for: server.address) {
             do {
@@ -701,11 +723,32 @@ final class AnisetteService {
         lastTestAt[key] = Date()
         let started = Date()
         do {
-            let result = try await AnisetteLocalService.shared.fetch(
-                identifier: UUID(),
-                existingAdiBlob: nil,
-                headers: Self.makeHeaders(settings: settings))
-            _ = result
+            // 与真实取数同一条路径：已有本地 ADI blob 时本地库直接在设备内算出 OTP，
+            // 不需要网络，也不该因为连不上 Apple 而把一次可用的本地生成判成失败；
+            // 没有 blob 才需要直连 Apple 做 provisioning，先快速探一下再决定，避免干等。
+            let blob = state.blobs[Self.localBlobKey].flatMap { Data(base64Encoded: $0) }
+            if blob == nil {
+                guard await Self.appleReachable() else {
+                    let ms = Int(Date().timeIntervalSince(started) * 1000)
+                    return TestOutcome(ok: false,
+                                       message: AuthService.appleUnreachableMessage,
+                                       milliseconds: ms)
+                }
+            }
+            let identifier = deviceIdentifier
+            let headers = Self.makeHeaders(settings: settings)
+            // 与 fetchLocal 一样套硬超时：底层 provisioning 连 Apple 没有暴露超时，网络不通会一直挂住。
+            // 检测只读：拿到结果就丢弃，不改写本机保存的 blob / lastServer。
+            _ = try await Self.withHardTimeout(
+                seconds: TimeInterval(Self.localProvisionTimeoutSeconds),
+                onTimeout: {
+                    SLToolError.message("本地 Anisette 连接 Apple 超时（timed out，\(Self.localProvisionTimeoutSeconds) 秒）。请检查网络/VPN，或到 设置 → Anisette → 数据来源 切回「远程节点」登录。")
+                }
+            ) {
+                try await AnisetteLocalService.shared.fetch(identifier: identifier,
+                                                            existingAdiBlob: blob,
+                                                            headers: headers)
+            }
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             return TestOutcome(ok: true, message: "可用 · \(ms) ms", milliseconds: ms)
         } catch {
@@ -749,22 +792,31 @@ final class AnisetteService {
     /// 旧身份可能是在全零序列号下配置的，只换登录请求里的序列号 Apple 仍会拒；
     /// 只清这台节点的 blob，不波及其他节点已缓存的身份，也不打断已登录的会话。
     func resetLoginIdentity() {
-        forgetAnisette(scope: .login)
+        // 身份整体作废：所有 scope 的内存缓存（含 30 秒远端缓存）一并丢弃，
+        // 避免刚重置后别的用途又从缓存里拿回旧身份的 OTP。
+        forgetAnisette()
+        manager.clearCache()
         var current = state
         if let last = current.lastServer, !last.isEmpty {
-            let target = Self.normalizedAddress(last)
-            let keys = current.blobs.keys.filter {
-                $0 == last || Self.normalizedAddress($0) == target
+            if last == Self.localServerName {
+                if current.blobs.removeValue(forKey: Self.localBlobKey) != nil {
+                    store.write(current, to: stateKey)
+                }
+                LogStore.shared.warn("-20970：已丢弃本地生成的旧设备身份，将用新序列号重新配置")
+            } else {
+                let target = Self.normalizedAddress(last)
+                let keys = current.blobs.keys.filter {
+                    $0 == last || Self.normalizedAddress($0) == target
+                }
+                for key in keys { current.blobs.removeValue(forKey: key) }
+                store.write(current, to: stateKey)
+                LogStore.shared.warn("-20970：已丢弃节点 \(last) 的旧设备身份，将用新序列号重新配置")
             }
-            for key in keys { current.blobs.removeValue(forKey: key) }
-            store.write(current, to: stateKey)
-            LogStore.shared.warn("-20970：已丢弃节点 \(last) 的旧设备身份，将用新序列号重新配置")
         } else if !current.blobs.isEmpty {
             current.blobs.removeAll()
             store.write(current, to: stateKey)
             LogStore.shared.warn("-20970：尚未记录成功节点，已清空全部 ADI 以全新身份重试")
         }
-        manager.clearCache()
     }
 
     /// 客户端信息是全局覆盖：换指纹后，所有节点当初签发的 ADI 都不再匹配。

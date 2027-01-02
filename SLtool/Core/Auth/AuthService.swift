@@ -143,6 +143,12 @@ final class AuthService {
             let fresh = try await Self.withNetworkRetry("账号授权校验") {
                 try await portal.fetchAccount(session: renewed)
             }
+            // 老版本升级上来还没有记录过「票据绑定的设备身份」：这次校验用这份 anisette
+            // 真的通过了 Apple，就把它记为锚点，之后续期不用先失败一次 -29004 再自愈。
+            if AnisetteService.shared.ticketMachineID(for: account.appleID) == nil {
+                AnisetteService.shared.recordTicketIdentity(appleID: account.appleID,
+                                                            machineID: renewed.anisetteData.machineID)
+            }
             LogStore.shared.info("会话校验通过：\(fresh.appleID)")
             return (fresh, renewed)
         } catch {
@@ -207,8 +213,8 @@ final class AuthService {
                                                               matching: reference)
         } catch let mismatch as AnisetteService.IdentityMismatch {
             identityAligned = false
-            if CredentialVault.load(preferredAppleID: account.appleID) == nil {
-                LogStore.shared.warn("续期时设备身份与登录时不一致，且本机没有保存密码：\(mismatch.localizedDescription)")
+            if CredentialVault.credential(for: account.appleID) == nil {
+                LogStore.shared.warn("续期时设备身份与登录时不一致，且本机没有保存该账号的密码：\(mismatch.localizedDescription)")
                 throw mismatch
             }
             LogStore.shared.warn("续期时设备身份与登录时不一致：跳过票据刷新，改用本机保存的密码重新登录并重新绑定设备")
@@ -307,7 +313,9 @@ final class AuthService {
             }
         }
 
-        guard let saved = CredentialVault.load(preferredAppleID: account.appleID) else {
+        // 只允许用「当前账号自己的」密码静默重登：多账号保险库里若当前账号没存密码、
+        // 别的账号存了，load(preferredAppleID:) 会回退到别的账号，等于把会话悄悄切成另一个 Apple ID。
+        guard let saved = CredentialVault.credential(for: account.appleID) else {
             if let ticketFailure {
                 // 有长效票据但不被 Apple 接受（-29004 等）：与「没有票据」区分开，
                 // 否则用户看到「没有可用的长效票据」会以为是存档坏了。
@@ -346,6 +354,32 @@ final class AuthService {
                 throw Self.rateLimitError()
             }
             LogStore.shared.warn("静默续期失败：\(error.localizedDescription)")
+            // -20970：旧设备身份可能是在全零序列号时期配置的，Apple 在 o=init 阶段直接拒绝。
+            // 丢弃该节点旧 ADI、用新序列号重新配置一份新身份后再静默重登一次（只一次）。
+            if Self.serverErrorCode(error) == -20970 {
+                LogStore.shared.warn("静默续期被 -20970 拒绝（旧设备身份），重置该节点身份后重试一次")
+                AnisetteService.shared.resetLoginIdentity()
+                if let reidentified = try? await AnisetteService.shared.fetch(settings: settings,
+                                                                               scope: .renew,
+                                                                               forceFresh: true) {
+                    do {
+                        let auth = try await Self.withNetworkRetry("静默续期(新设备身份)") {
+                            try await portal.authenticate(appleID: saved.appleID,
+                                                          password: saved.password,
+                                                          anisetteData: reidentified,
+                                                          xcodeVersion: settings.xcodeVersion,
+                                                          verificationHandler: nil)
+                        }
+                        LogStore.shared.info("静默续期成功（新设备身份）：\(auth.account.appleID)")
+                        AnisetteService.shared.recordTicketIdentity(appleID: saved.appleID,
+                                                                    machineID: auth.session.anisetteData.machineID)
+                        return (auth.account, auth.session)
+                    } catch {
+                        LogStore.shared.warn("新设备身份静默续期仍失败：\(error.localizedDescription)")
+                        throw Self.localize(error)
+                    }
+                }
+            }
             if isFingerprintRejected(error) || AuthService.isSessionExpired(error) {
                 AnisetteService.shared.discardRejected(scope: .renew)
                 if let fresh = try? await freshAnisette() {

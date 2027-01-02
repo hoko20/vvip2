@@ -90,8 +90,19 @@ enum CredentialVault {
         return Credential(appleID: id, password: password)
     }
 
+    /// 只取指定账号自己的密码，绝不回退到别的 Apple ID。
+    /// `load(preferredAppleID:)` 为了兼容"换过 Apple ID"会在首选账号没有密码时返回任意一条，
+    /// 自动续期若直接用那条密码重登，会把当前账号悄悄切成另一个账号——这里必须按账号严格取。
+    static func credential(for appleID: String) -> Credential? {
+        let trimmed = appleID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let password = password(for: trimmed) else { return nil }
+        return Credential(appleID: trimmed, password: password)
+    }
+
+    /// 判断某个账号是否保存了密码；指定账号时只看它自己，不把别的账号算进来。
     static func hasSavedCredential(for appleID: String? = nil) -> Bool {
-        load(preferredAppleID: appleID) != nil
+        if let appleID { return password(for: appleID) != nil }
+        return load() != nil
     }
 
     /// 列出本机保存过密码的全部 Apple ID（归一化小写）。
