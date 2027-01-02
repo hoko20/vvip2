@@ -387,6 +387,34 @@ final class AuthService {
 
     // MARK: - 错误转中文
 
+    /// 本机直连 Apple 认证域名失败时的统一提示（首次 Anisette provisioning 必须走 Apple）。
+    static let appleUnreachableMessage = """
+    本机当前直连不上 Apple 认证服务（gsa.apple.com）。
+    首次给节点配置 Anisette 设备身份、登录和校验都需要设备先能访问 Apple，只换 Anisette 节点无效。
+    请开启 VPN（需代理 Apple 域名）或更换网络后重试。
+    """
+
+    /// 网络类失败按「真正连不上的主机」区分文案：
+    /// - Apple 域名：设备连不上 Apple，换节点无效；
+    /// - Anisette 节点域名：指明是哪台节点断了，引导换节点/开 VPN。
+    static func networkFailureMessage(for error: Error) -> String {
+        let host = AnisetteService.failingHost(of: error)
+        if AnisetteService.isAppleHost(host) {
+            return """
+            本机直连 Apple 认证服务（\(host ?? "gsa.apple.com")）被当前网络中断/超时，已自动重试仍未成功。
+            首次给节点配置 Anisette 设备身份、登录和校验都需要设备直接访问 Apple，只换 Anisette 节点无效。
+            请开启 VPN（需代理 Apple 域名）或更换网络后重试。
+            """
+        }
+        if let host, !host.isEmpty {
+            return """
+            到 Anisette 节点 \(host) 的连接被当前网络中断/超时，已自动重试仍未成功。
+            可到「Anisette 服务器」换其他节点；若每个节点都是同样报错，说明当前网络访问不到这些节点，请开 VPN 或换网络后重试。
+            """
+        }
+        return "到 Apple / Anisette 节点的链路被当前网络中断，已自动重试仍未成功。开 VPN 后可以成功，说明是本地网络到苹果服务不稳定：请连接 VPN 或换网络重试；若固定了 Anisette 节点，也可到「Anisette 服务器」取消固定后重试"
+    }
+
     static func localize(_ error: Error) -> Error {
         let raw = error.localizedDescription
         // -22411 是服务端限流，不是指纹被拒：换设备信息/换节点无效，还会延长窗口。
@@ -417,18 +445,20 @@ final class AuthService {
         if raw.contains("-45061") || raw.localizedCaseInsensitiveContains("not provisioned for this server") {
             return SLToolError.message("Anisette 节点的设备配置（-45061）已失效。程序已自动重置重试；若仍失败，到「Anisette 服务器」换节点，或取消固定节点后重试")
         }
-        // 瞬时网络抖动：程序内已自动重试 3 次，仍失败才提示用户检查链路。
+        // 瞬时网络抖动：程序内已自动重试，仍失败才提示用户检查链路。
         if let urlError = error as? URLError {
             switch urlError.code {
             case .notConnectedToInternet, .networkConnectionLost, .timedOut,
                  .cannotFindHost, .cannotConnectToHost, .cannotLoadFromNetwork:
-                return SLToolError.message("到 Apple / Anisette 节点的链路被当前网络中断，已自动重试仍未成功。开 VPN 后可以成功，说明是本地网络到苹果服务不稳定：请连接 VPN 或换网络重试；若固定了 Anisette 节点，也可到「Anisette 服务器」取消固定后重试")
+                return SLToolError.message(networkFailureMessage(for: error))
             default:
                 break
             }
         }
-        if raw.contains("网络连接已中断") || raw.contains("似乎已断开") {
-            return SLToolError.message("到 Apple / Anisette 节点的链路被当前网络中断，已自动重试仍未成功。开 VPN 后可以成功，说明是本地网络到苹果服务不稳定：请连接 VPN 或换网络重试；若固定了 Anisette 节点，也可到「Anisette 服务器」取消固定后重试")
+        if raw.contains("网络连接已中断") || raw.contains("似乎已断开")
+            || raw.localizedCaseInsensitiveContains("socket is not connected")
+            || raw.localizedCaseInsensitiveContains("network connection was lost") {
+            return SLToolError.message(networkFailureMessage(for: error))
         }
         if let error = error as? DeveloperPortalError {
             return SLToolError.message(message(for: error))

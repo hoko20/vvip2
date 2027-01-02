@@ -48,13 +48,15 @@ final class AnisetteService {
     private let autoAttemptLimit = 3
     /// 两次尝试之间的间隔，给服务器和网络留出余量
     private let attemptGap: UInt64 = 400_000_000
-    /// 手动检测的冷却时间，防止连续点击
+    /// 手动检测的冷却时间，防止连续点击。
+    /// 按检测对象（每个节点 / 本地）分别计时：之前是全局一把锁，点完 A 节点再点 B
+    /// 会被「请等 3 秒后再检测」挡回去，看上去像节点全部不可测。
     private let testCooldown: TimeInterval = 3
 
     private let manager = AnisetteDataManager.shared
     private let store = Store.shared
     private let stateKey = "anisette"
-    private var lastTestAt: Date?
+    private var lastTestAt: [String: Date] = [:]
 
     /// 短时复用同一份 Anisette。
     ///
@@ -216,6 +218,52 @@ final class AnisetteService {
     /// 本地生成的 ADI blob 与任何远程节点隔离，避免两套设备身份互相污染。
     private static let localBlobKey = "__local_oda__"
 
+    /// 地址归一化：忽略首尾空白、结尾斜杠与大小写差异，避免同一台节点因为
+    /// 列表/固定/历史缓存写法不同而取不到已保存的 ADI。
+    private static func normalizedAddress(_ address: String) -> String {
+        address.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            .lowercased()
+    }
+
+    /// 取某台节点在本机已保存的 ADI blob。
+    private func storedBlob(for address: String) -> Data? {
+        let target = Self.normalizedAddress(address)
+        let current = state
+        if let raw = current.blobs[address] {
+            return Data(base64Encoded: raw)
+        }
+        if let match = current.blobs.first(where: { Self.normalizedAddress($0.key) == target })?.value {
+            return Data(base64Encoded: match)
+        }
+        return nil
+    }
+
+    /// 从网络错误里取出真正连接失败的 URL host。
+    /// 首次 provisioning 会由本机直接请求 Apple（gsa.apple.com），随后才联系节点；
+    /// 只有拿到 host 才能说清到底是「连不上 Apple」还是「连不上这台节点」。
+    static func failingHost(of error: Error) -> String? {
+        let ns = error as NSError
+        if let url = ns.userInfo[NSURLErrorFailingURLErrorKey] as? URL { return url.host?.lowercased() }
+        if let text = ns.userInfo[NSURLErrorFailingURLStringErrorKey] as? String,
+           let url = URL(string: text) { return url.host?.lowercased() }
+        if let text = ns.userInfo["NSErrorFailingURLStringKey"] as? String,
+           let url = URL(string: text) { return url.host?.lowercased() }
+        return nil
+    }
+
+    /// 是否 Apple 自家域名（gsa / idmsa / developer 等）。
+    static func isAppleHost(_ host: String?) -> Bool {
+        guard let host, !host.isEmpty else { return false }
+        return host == "apple.com" || host.hasSuffix(".apple.com")
+    }
+
+    /// 设备当前能否直连 Apple 认证域名（gsa.apple.com）。
+    /// 用于首次 provisioning 前的快速失败：查不到 Apple 就没必要逐台节点等超时。
+    static func appleReachable() async -> Bool {
+        (try? await probeAppleReachability()) ?? false
+    }
+
     private var state: State {
         get { store.read(State.self, from: stateKey) ?? State() }
         set { store.write(newValue, to: stateKey) }
@@ -331,8 +379,20 @@ final class AnisetteService {
 
         LogStore.shared.info("Anisette：本次使用 \(attempts.count) 台（共 \(addresses.count) 台）\(headers == nil ? "" : "，已应用客户端信息覆盖")")
 
+        // 没有任何一台候选节点在本机配置过 ADI 时，每台都要先由本机直连 Apple 完成
+        // provisioning（lookup → SPIM → CPIM）。Apple 连不上时换多少台节点结果都一样，
+        // 先做一次快速探测直接给出准确原因，避免逐台卡到超时再报含糊的「链路中断」。
+        let hasProvisionedNode = attempts.contains { self.storedBlob(for: $0) != nil }
+        if !hasProvisionedNode {
+            let appleOK = await Self.appleReachable()
+            if !appleOK {
+                LogStore.shared.warn("Anisette：本机直连 Apple 不通，且候选节点都没有本机 ADI，跳过逐台重试")
+                throw SLToolError.message(AuthService.appleUnreachableMessage)
+            }
+        }
+
         var lastError: Error?
-        for (index, address) in attempts.enumerated() {
+        attemptsLoop: for (index, address) in attempts.enumerated() {
             guard let url = URL(string: address) else { continue }
             if index > 0 {
                 try? await Task.sleep(nanoseconds: attemptGap)
@@ -348,7 +408,7 @@ final class AnisetteService {
                 if attempt > 0 {
                     try? await Task.sleep(nanoseconds: 500_000_000 * UInt64(attempt))
                 }
-                let blob = current.blobs[address].flatMap { Data(base64Encoded: $0) }
+                let blob = current.blobs[address].flatMap { Data(base64Encoded: $0) } ?? storedBlob(for: address)
                 do {
                     let result = try await manager.fetchAnisetteData(mode: .remote(server: url),
                                                                      identifier: deviceIdentifier,
@@ -364,10 +424,20 @@ final class AnisetteService {
                     return result.data
                 } catch {
                     lastError = error
+                    // 首次 provisioning（没有可用 ADI）：本机直连 Apple 的阶段就断了。
+                    // 这一步跟节点无关，换哪台都会一样失败，直接停止逐台空转。
+                    let failedHost = Self.failingHost(of: error)
+                    if blob == nil, Self.isAppleHost(failedHost) {
+                        LogStore.shared.warn("Anisette 首次配置在直连 Apple（\(failedHost ?? "apple")）阶段失败，换节点无效，停止重试")
+                        break attemptsLoop
+                    }
                     // ADI 失效：清掉坏 blob，让下一次 attempt 以 nil 重新 provisioning。
                     if Self.isReprovisionError(error), blob != nil {
                         LogStore.shared.warn("Anisette 节点 \(url.host ?? address) 的 ADI 已失效，正在重置并重新配置")
-                        current.blobs.removeValue(forKey: address)
+                        let staleKeys = Array(current.blobs.keys).filter {
+                            $0 == address || Self.normalizedAddress($0) == Self.normalizedAddress(address)
+                        }
+                        for key in staleKeys { current.blobs.removeValue(forKey: key) }
                         store.write(current, to: stateKey)
                         manager.clearCache()
                         continue
@@ -420,22 +490,32 @@ final class AnisetteService {
     }
     private var lastCatalogRefreshFailure: Date?
 
-    /// 手动检测单个服务器：只申请 Anisette 数据，不会登录 Apple ID
+    /// 手动检测单个服务器：只申请 Anisette 数据，不会登录 Apple ID。
+    ///
+    /// 检测必须复用本机已保存的该节点 ADI（与真实登录/校验同一条 HTTP 路径）：
+    /// 之前每次检测都传 `existingAdiBlob: nil`，等于强制做一次完整 provisioning，
+    /// 而 provisioning 需要本机**直接访问 Apple（gsa.apple.com）**；一旦本机连不上
+    /// Apple，所有节点都会返回同一句「链路被网络中断」，看上去像节点全挂了，
+    /// 其实节点根本没测到。现在：有 ADI 只测节点 `/v3/get_headers`；没有 ADI 才
+    /// 先快速探测 Apple，连不上就直接说明原因。
     func test(_ server: AnisetteServer, settings: Settings) async -> TestOutcome {
-        if let lastTestAt, Date().timeIntervalSince(lastTestAt) < testCooldown {
+        let key = "remote:\(server.address)"
+        if let last = lastTestAt[key], Date().timeIntervalSince(last) < testCooldown {
             return TestOutcome(ok: false, message: "请等 \(Int(testCooldown)) 秒后再检测", milliseconds: 0)
         }
-        lastTestAt = Date()
+        lastTestAt[key] = Date()
 
         guard let url = URL(string: server.address) else {
             return TestOutcome(ok: false, message: "地址无效", milliseconds: 0)
         }
         let started = Date()
         do {
-            _ = try await manager.fetchAnisetteData(mode: .remote(server: url),
-                                                    identifier: UUID(),
-                                                    existingAdiBlob: nil,
-                                                    headers: Self.makeHeaders(settings: settings))
+            let result = try await fetchForTest(server: server, url: url, settings: settings)
+            if let newBlob = result.newAdiBlob {
+                var current = state
+                current.blobs[server.address] = newBlob.base64EncodedString()
+                store.write(current, to: stateKey)
+            }
             let ms = Int(Date().timeIntervalSince(started) * 1000)
             return TestOutcome(ok: true, message: "可用 · \(ms) ms", milliseconds: ms)
         } catch {
@@ -444,6 +524,42 @@ final class AnisetteService {
                                message: AuthService.localize(error).localizedDescription,
                                milliseconds: ms)
         }
+    }
+
+    /// 检测专用取数：优先复用本机该节点已有的 ADI；只有确实没配置过（或节点判定
+    /// ADI 失效）才走完整 provisioning，并且先确认本机能连上 Apple，避免空等超时。
+    private func fetchForTest(server: AnisetteServer,
+                              url: URL,
+                              settings: Settings) async throws -> (data: AnisetteData, newAdiBlob: Data?) {
+        let identifier = deviceIdentifier
+        let headers = Self.makeHeaders(settings: settings)
+
+        if let blob = storedBlob(for: server.address) {
+            do {
+                return try await manager.fetchAnisetteData(mode: .remote(server: url),
+                                                           identifier: identifier,
+                                                           existingAdiBlob: blob,
+                                                           headers: headers)
+            } catch {
+                // 不是 ADI 失效（网络断了 / 节点 5xx / 鉴权失败）：原样上报，不要当没配置过重来
+                guard Self.isReprovisionError(error) else { throw error }
+                LogStore.shared.warn("检测时节点 \(url.host ?? server.address) 的 ADI 已失效，准备重新配置")
+                var current = state
+                current.blobs.removeValue(forKey: server.address)
+                if let stale = current.blobs.first(where: { Self.normalizedAddress($0.key) == Self.normalizedAddress(server.address) })?.key {
+                    current.blobs.removeValue(forKey: stale)
+                }
+                store.write(current, to: stateKey)
+            }
+        }
+
+        guard await Self.appleReachable() else {
+            throw SLToolError.message(AuthService.appleUnreachableMessage)
+        }
+        return try await manager.fetchAnisetteData(mode: .remote(server: url),
+                                                   identifier: identifier,
+                                                   existingAdiBlob: nil,
+                                                   headers: headers)
     }
 
     // MARK: - 本地库管理
@@ -477,10 +593,11 @@ final class AnisetteService {
 
     /// 检测本地库能否真正生成一份 Anisette 数据（只取数据，不登录 Apple ID）。
     func testLocal(settings: Settings) async -> TestOutcome {
-        if let lastTestAt, Date().timeIntervalSince(lastTestAt) < testCooldown {
+        let key = "local"
+        if let last = lastTestAt[key], Date().timeIntervalSince(last) < testCooldown {
             return TestOutcome(ok: false, message: "请等 \(Int(testCooldown)) 秒后再检测", milliseconds: 0)
         }
-        lastTestAt = Date()
+        lastTestAt[key] = Date()
         let started = Date()
         do {
             let result = try await AnisetteLocalService.shared.fetch(
@@ -770,6 +887,7 @@ final class AnisetteService {
         }
         return raw.localizedCaseInsensitiveContains("network connection")
             || raw.localizedCaseInsensitiveContains("internet connection")
+            || raw.localizedCaseInsensitiveContains("socket is not connected")
             || raw.localizedCaseInsensitiveContains("timed out")
             || raw.localizedCaseInsensitiveContains("time out")
             || raw.localizedCaseInsensitiveContains("connection reset")
