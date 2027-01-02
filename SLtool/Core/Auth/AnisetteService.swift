@@ -463,7 +463,7 @@ final class AnisetteService {
         var current = state
         current.servers = addresses
 
-        LogStore.shared.info("Anisette：本次使用 \(attempts.count) 台（共 \(addresses.count) 台）\(headers == nil ? "" : "，已应用客户端信息覆盖")\(reference == nil ? "" : "，需与登录身份一致")")
+        LogStore.shared.info("Anisette：本次使用 \(attempts.count) 台（共 \(addresses.count) 台），序列号 \(headers.serialNumber ?? Self.defaultSerialNumber)\(reference == nil ? "" : "，需与登录身份一致")")
 
         // 没有任何一台候选节点在本机配置过 ADI 时，每台都要先由本机直连 Apple 完成
         // provisioning（lookup → SPIM → CPIM）。Apple 连不上时换多少台节点结果都一样，
@@ -744,6 +744,29 @@ final class AnisetteService {
         LogStore.shared.info("登录重试：已重置全部 ADI 并跳过上次节点，将重新配置设备身份")
     }
 
+    /// 登录被 Apple 以 `-20970` 拒绝时调用：丢弃刚用过的节点在本机保存的 ADI，
+    /// 让下一次 fetch 用新序列号（`C02000010000`）重新走一遍 provisioning。
+    /// 旧身份可能是在全零序列号下配置的，只换登录请求里的序列号 Apple 仍会拒；
+    /// 只清这台节点的 blob，不波及其他节点已缓存的身份，也不打断已登录的会话。
+    func resetLoginIdentity() {
+        forgetAnisette(scope: .login)
+        var current = state
+        if let last = current.lastServer, !last.isEmpty {
+            let target = Self.normalizedAddress(last)
+            let keys = current.blobs.keys.filter {
+                $0 == last || Self.normalizedAddress($0) == target
+            }
+            for key in keys { current.blobs.removeValue(forKey: key) }
+            store.write(current, to: stateKey)
+            LogStore.shared.warn("-20970：已丢弃节点 \(last) 的旧设备身份，将用新序列号重新配置")
+        } else if !current.blobs.isEmpty {
+            current.blobs.removeAll()
+            store.write(current, to: stateKey)
+            LogStore.shared.warn("-20970：尚未记录成功节点，已清空全部 ADI 以全新身份重试")
+        }
+        manager.clearCache()
+    }
+
     /// 客户端信息是全局覆盖：换指纹后，所有节点当初签发的 ADI 都不再匹配。
     func clearAllBlobs() {
         forgetAnisette()
@@ -926,9 +949,8 @@ final class AnisetteService {
         return dict
     }
 
-    private static func makeHeaders(settings: Settings) -> AnisetteRequestHeaders? {
+    private static func makeHeaders(settings: Settings) -> AnisetteRequestHeaders {
         let dict = effectiveOverrideDictionary(settings)
-        guard !dict.isEmpty else { return nil }
 
         func value(_ keys: [String]) -> String? {
             keys.compactMap { dict[$0] }.first { !$0.isEmpty }
@@ -941,9 +963,30 @@ final class AnisetteService {
         headers.localUserID = value(["custom_local_user_id", "customLocalUserID"])
         headers.locale = value(["custom_locale", "customLocale"])
         headers.timeZone = value(["custom_time_zone", "customTimeZone"])
-        headers.serialNumber = value(["custom_serial_number", "customSerialNumber"])
         headers.routingInfo = value(["custom_routing_info", "customRoutingInfo"])
+
+        // 序列号必须显式覆盖：AnisetteKit 的默认值是 "0"，全零的合成序列号会被
+        // Apple 在 GrandSlam `o=init` 阶段直接以 -20970 拒绝（密码还没校验）。
+        // 2027-01-01 起 Apple 同时拒掉了全零的 provisioning 序列号 C02000000000，
+        // 对齐 LiveContainer/SideSign 1127a43 与 nab138/isideload 1.0.4（iLoader 2.4.9）
+        // 统一改用 C02000010000；provisioning 与登录两步都带同一个值。
+        let customSerial = value(["custom_serial_number", "customSerialNumber"])
+        if let customSerial, !Self.isRetiredSyntheticSerial(customSerial) {
+            headers.serialNumber = customSerial
+        } else {
+            headers.serialNumber = Self.defaultSerialNumber
+        }
         return headers
+    }
+
+    /// 登录与配置设备身份时发送的合成序列号（`X-Apple-I-SRL-NO`）。
+    /// 第四位是 0，不可能与任何真实 12 位 Mac 序列号碰撞。
+    static let defaultSerialNumber = "C02000010000"
+
+    /// 已被 Apple 拒绝的全零合成序列号（旧默认 `"0"` / 旧 provisioning 序列号 `C02000000000`）。
+    static func isRetiredSyntheticSerial(_ serial: String) -> Bool {
+        let trimmed = serial.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return trimmed.isEmpty || trimmed == "0" || trimmed == "C02000000000"
     }
 
     /// 服务端 ADI 失效：必须清空本地 blob 重新走 provisioning，

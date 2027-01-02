@@ -35,7 +35,7 @@ final class AuthService {
         guard !trimmed.isEmpty else { throw SLToolError.message("请输入 Apple ID") }
         guard !password.isEmpty else { throw SLToolError.message("请输入密码") }
 
-        let anisette = try await AnisetteService.shared.fetch(settings: settings, scope: .login, forceFresh: true)
+        var anisette = try await AnisetteService.shared.fetch(settings: settings, scope: .login, forceFresh: true)
         portal = Self.makePortal(settings: settings)
         let gate = TwoFactorGate()
         let metrics = AuthMetrics()
@@ -59,27 +59,49 @@ final class AuthService {
         }
 
         LogStore.shared.info("开始登录 \(trimmed)（Xcode \(settings.xcodeVersion)）")
-        do {
-            let auth = try await attempt(anisette)
-            // 记下这张 GrandSlam 票据绑定在哪台 Anisette 设备身份上：
-            // 之后续期刷新票据必须用同一 machineID，否则会被 Apple 判 -29004。
-            AnisetteService.shared.recordTicketIdentity(appleID: trimmed,
-                                                        machineID: auth.session.anisetteData.machineID)
-            let (requests, callbacks) = metrics.snapshot()
-            LogStore.shared.info("登录成功：\(auth.account.appleID) · 认证请求 \(requests) 次 / 2FA 回调 \(callbacks) 次")
-            return (auth.account, auth.session)
-        } catch {
-            // 不再自动换 Anisette 重跑：重跑必然再次触发 2FA，既重置了用户刚输的验证码，
-            // 又让 UI 的 continuation 收到"验证请求已更新"。把决定权交还用户，由失败卡片的
-            // 「重试登录」显式重置设备身份后重新走一遍，行为可预期。
-            if Self.isAuthRetryable(error) {
+        // -20970 只自动重试一次：旧设备身份可能是在全零序列号（"0" / C02000000000）
+        // 下配置的，统一改用 C02000010000 后需要重新 provisioning 一份新身份；
+        // 第二次仍 -20970 说明不是旧身份问题，立即停止，避免反复打 Apple。
+        var retriedAfter20970 = false
+        while true {
+            do {
+                let auth = try await attempt(anisette)
+                // 记下这张 GrandSlam 票据绑定在哪台 Anisette 设备身份上：
+                // 之后续期刷新票据必须用同一 machineID，否则会被 Apple 判 -29004。
+                AnisetteService.shared.recordTicketIdentity(appleID: trimmed,
+                                                            machineID: auth.session.anisetteData.machineID)
                 let (requests, callbacks) = metrics.snapshot()
-                LogStore.shared.warn("Apple 暂时拒绝本次认证（认证请求 \(requests) 次 / 2FA 回调 \(callbacks) 次），交由用户重试：\(error.localizedDescription)")
-                if let onAuthRetry { await MainActor.run { onAuthRetry() } }
-            } else {
-                LogStore.shared.error("登录失败：\(error.localizedDescription)")
+                LogStore.shared.info("登录成功：\(auth.account.appleID) · 认证请求 \(requests) 次 / 2FA 回调 \(callbacks) 次")
+                return (auth.account, auth.session)
+            } catch {
+                // -20970：Apple 在密码校验前拒绝设备身份/序列号，尚未进入 2FA。
+                // 此时丢弃该节点旧 ADI 并用新序列号重新配置，再试一次。
+                if Self.serverErrorCode(error) == -20970, !retriedAfter20970, !gate.isEntered {
+                    retriedAfter20970 = true
+                    LogStore.shared.warn("登录被 Apple 以 -20970 拒绝（设备身份/序列号不被接受），重置该节点身份后重试一次")
+                    AnisetteService.shared.resetLoginIdentity()
+                    do {
+                        anisette = try await AnisetteService.shared.fetch(settings: settings,
+                                                                          scope: .login,
+                                                                          forceFresh: true)
+                        continue
+                    } catch let fetchError {
+                        LogStore.shared.warn("重置设备身份后获取 Anisette 失败：\(fetchError.localizedDescription)")
+                        throw Self.localize(fetchError)
+                    }
+                }
+                // 不再自动换 Anisette 重跑：重跑必然再次触发 2FA，既重置了用户刚输的验证码，
+                // 又让 UI 的 continuation 收到"验证请求已更新"。把决定权交还用户，由失败卡片的
+                // 「重试登录」显式重置设备身份后重新走一遍，行为可预期。
+                if Self.isAuthRetryable(error) {
+                    let (requests, callbacks) = metrics.snapshot()
+                    LogStore.shared.warn("Apple 暂时拒绝本次认证（认证请求 \(requests) 次 / 2FA 回调 \(callbacks) 次），交由用户重试：\(error.localizedDescription)")
+                    if let onAuthRetry { await MainActor.run { onAuthRetry() } }
+                } else {
+                    LogStore.shared.error("登录失败：\(error.localizedDescription)")
+                }
+                throw Self.localize(error)
             }
-            throw Self.localize(error)
         }
     }
 
@@ -364,7 +386,7 @@ final class AuthService {
 
     /// Apple 对当前认证会话 / 设备指纹的临时拒绝，换一份 Anisette 值得重试一次。
     /// -22411 不在这里：它是服务端限流（rateLimited），换指纹无效且会加剧限流。
-    /// -20970 也不在这里：它是客户端自报名称缺失，在密码校验前就被拒，换指纹无效且浪费配额。
+    /// -20970 也不在这里：它在 `signIn` 中单独处理（丢弃旧设备身份、换新序列号重新配置后只重试一次）。
     private static func isAuthRetryable(_ error: Error) -> Bool {
         guard let code = serverErrorCode(error) else { return false }
         return code == -22421 || code == -22410
@@ -527,8 +549,9 @@ final class AuthService {
         }
         if let code = serverErrorCode(error), code == -20970 {
             return SLToolError.message("""
-            Apple 要求客户端标识（-20970），账号密码没有错，不用改密码、也不用重置设备信息。
-            请更新到最新版 SLtool 后重试；若更新后仍出现，请导出日志反馈。
+            Apple 要求客户端标识（-20970）：设备身份序列号/客户端标识被拒，账号密码没有错，不用改密码。
+            本版本已统一使用新的设备序列号（C02000010000），并自动重置设备身份重试过一次仍被拒绝。
+            请确认网络/VPN 正常、等 1–2 分钟后重试；若仍失败，到「设置 → Anisette 服务器」换一台 Mac 节点后重试，或导出日志反馈。
             """)
         }
         if raw.contains("1100") || raw.localizedCaseInsensitiveContains("session has expired") {
