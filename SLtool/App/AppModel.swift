@@ -1876,10 +1876,15 @@ final class AppModel: ObservableObject {
         do {
             let renewed = try await AuthService.shared.freshen(current.session, settings: settings)
             updated.session = renewed
+            // 写回并落盘：否则 freshen 后的 Anisette 只活在 120 秒缓存里，
+            // 下一次操作又拿旧的 session.anisetteData 去对身份，造成「同机身份漂移」。
+            self.account = updated
+            self.persist()
             if announceProgress { setTaskSubtitle("设备验证完成，正在继续…") }
         } catch {
             // 设备验证失败不直接中断：缓存可能仍可用，交给后续业务请求判定 1100；
             // 但必须留日志，否则「等了很久又跳自动续期」无法定位。
+            // 若是设备身份与登录时不一致，业务请求吃到 1100 后会走 renew 的准确提示。
             LogStore.shared.warn("Anisette 设备验证获取失败，沿用当前会话：\(error.localizedDescription)")
         }
         cachedOperationAccount = (updated, Date())
@@ -1975,8 +1980,11 @@ final class AppModel: ObservableObject {
                 账号、证书和已安装应用都不会丢。
                 """)
             }
-            // AuthService 已经把「限流 / 没有票据 / 没有密码」翻成了准确中文说明，直接透传。
+            // AuthService 已经把「限流 / 没有票据 / 没有密码 / 设备身份不一致」翻成了准确中文说明，直接透传。
             if error is SLToolError { throw error }
+            if let mismatch = error as? AnisetteService.IdentityMismatch {
+                throw SLToolError.message(mismatch.message)
+            }
             throw SLToolError.message("""
             登录会话已过期，自动续期未成功：\(error.localizedDescription)。
             账号和安装记录都还在；到登录页重新登录一次即可（这次会记住凭据，之后可自动续期）。

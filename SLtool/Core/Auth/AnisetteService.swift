@@ -283,28 +283,107 @@ final class AnisetteService {
 
     // MARK: - 获取数据
 
+    /// 设备身份与登录时不一致。
+    ///
+    /// 单独成类型，便于续期时与「网络失败 / 限流 / 指纹被拒」区分：
+    /// 会话里的 GrandSlam 长效票据（`idmsToken + sk + c`）是绑定在**登录时那台
+    /// Anisette 设备身份**上的。续期时若从另一台节点 / 重新 provisioning 的 ADI /
+    /// 改过的客户端信息拿到了不同 machineID 的 Anisette 去刷新票据，Apple 必然
+    /// 返回 `-29004 environment mismatch`（甚至把这张票据当成另一台设备）。
+    /// 这种情况换指纹、换 OTP 都救不了：只能换回登录时的设备身份，或重新登录一次
+    /// 让票据重新绑定到新身份。
+    struct IdentityMismatch: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    /// 两份 Anisette 数据是否属于同一台「设备」。
+    ///
+    /// 只以 machineID（`X-Apple-I-MD-M`）为准：它由 ADI（provisioning 生成的持久
+    /// blob）派生，同一节点 + 同一 blob 永远相同，换节点 / 重新 provisioning 必变；
+    /// 而 OTP（`X-Apple-I-MD`）、routingInfo、时间戳每次请求都不同，不能用来比对。
+    /// deviceID / serialNumber 不参与判定：部分节点的 `get_headers` 会按请求随机
+    /// 填这两个字段，拿它们比对会把正常续期误判成身份不一致。
+    static func sameDeviceIdentity(_ a: AnisetteData, _ b: AnisetteData) -> Bool {
+        let left = a.machineID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let right = b.machineID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !left.isEmpty, !right.isEmpty else { return true }
+        return left == right
+    }
+
+    static func identityMismatchMessage() -> String {
+        """
+        Apple 设备身份与登录时不一致：登录时那台 Anisette 设备指纹现在拿不到了。
+        通常是登录后更换/固定了 Anisette 节点、清过 Anisette 缓存、切换了数据来源或改过客户端信息，
+        Apple 会把这种续期判为环境不匹配（-29004）。
+        请到「设置 → Anisette 服务器」换回登录时用的节点（或取消固定 / 关闭新版设备信息覆盖），
+        或到「设置 → 账号与授权」重新登录一次。账号、证书和已安装应用都不会丢。
+        """
+    }
+
+    // MARK: - 登录票据绑定的设备身份
+
+    /// 记录「当前账号的 GrandSlam 票据绑定在哪台 Anisette 设备身份上」（machineID）。
+    ///
+    /// Session 里会同时保存一份 anisetteData，但它可能被后续操作换成了另一台节点的数据；
+    /// 真正决定 `refreshSession` 能否通过的是登录（或密码重登）那一刻绑定的 machineID。
+    /// 按 Apple ID 分开存，多账号保险库切换时互不覆盖。
+    private static func ticketMachineKey(for appleID: String) -> String {
+        "sl.anisette.ticketMachineID.\(appleID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())"
+    }
+
+    func recordTicketIdentity(appleID: String, machineID: String) {
+        let normalized = machineID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !appleID.isEmpty, !normalized.isEmpty else { return }
+        UserDefaults.standard.set(normalized, forKey: Self.ticketMachineKey(for: appleID))
+    }
+
+    func ticketMachineID(for appleID: String) -> String? {
+        let value = UserDefaults.standard.string(forKey: Self.ticketMachineKey(for: appleID))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let value, !value.isEmpty else { return nil }
+        return value
+    }
+
     /// - Parameter scope: 本次用途。不同用途的缓存互相隔离：登录那份不会被校验/续期/业务复用。
     /// - Parameter forceFresh: 明确要求换一份（仅登录与被 Apple 拒绝后重试使用）。
     ///   只清当前 scope 的缓存，不影响其他用途已有的那份。
-    func fetch(settings: Settings, scope: Scope = .operation, forceFresh: Bool = false) async throws -> AnisetteData {
+    /// - Parameter reference: 需要对齐的设备身份（通常是 `session.anisetteData`）。
+    ///   续期 / 校验 / 日常操作都必须与登录时保持同一台设备身份，否则 Apple 会判
+    ///   `-29004 environment mismatch` 或提前让令牌失效（1100）。传入后：
+    ///   缓存身份不符会丢弃重取；节点返回的身份不符会跳过该节点继续找同一身份的节点；
+    ///   全部不符则抛出 `IdentityMismatch`，而不是把另一台设备的指纹送去打 Apple。
+    ///   登录（signIn）自身不需要传。
+    func fetch(settings: Settings,
+               scope: Scope = .operation,
+               forceFresh: Bool = false,
+               matching reference: AnisetteData? = nil) async throws -> AnisetteData {
         let identity = identityKey(settings: settings, scope: scope)
         if forceFresh {
             forgetAnisette(scope: scope)
         } else if let cached = cachedAnisette(identity: identity, scope: scope) {
-            LogStore.shared.info("Anisette 命中 5 分钟内的复用缓存，跳过网络请求")
-            return cached
+            if let reference, !Self.sameDeviceIdentity(cached, reference) {
+                // 这份缓存来自另一台「设备身份」（不同节点 / 重新 provisioning / 改过客户端信息）。
+                // 它的 OTP 本身是好的，但拿去刷新绑定在原设备上的 GrandSlam 票据会被判 -29004，
+                // 所以丢弃缓存，按登录身份重新找节点。
+                LogStore.shared.warn("Anisette 缓存(\(scope.rawValue)) 与登录身份不一致，丢弃并按登录身份重新获取")
+                forgetAnisette(scope: scope)
+            } else {
+                LogStore.shared.info("Anisette 命中 5 分钟内的复用缓存，跳过网络请求")
+                return cached
+            }
         }
 
         if settings.anisetteSource == .local {
-            return try await fetchLocal(identity: identity, scope: scope, settings: settings)
+            return try await fetchLocal(identity: identity, scope: scope, settings: settings, reference: reference)
         }
-        return try await fetchRemote(identity: identity, scope: scope, settings: settings)
+        return try await fetchRemote(identity: identity, scope: scope, settings: settings, reference: reference)
     }
 
     /// 本地 ODA：用外部导入的 ADI 原生库在设备内直接生成指纹。
     /// 不经过节点列表；ADI blob 用独立 key 存放，与远程节点的 blob 隔离。
     /// provisioning 仍需连 Apple 服务器，网络抖动按瞬时错误处理。
-    private func fetchLocal(identity: String, scope: Scope, settings: Settings) async throws -> AnisetteData {
+    private func fetchLocal(identity: String, scope: Scope, settings: Settings, reference: AnisetteData? = nil) async throws -> AnisetteData {
         let local = AnisetteLocalService.shared
         guard local.isReady() else {
             throw SLToolError.message("本地 Anisette 库未就绪，请到 设置 → Anisette → 数据来源 导入库文件")
@@ -341,11 +420,16 @@ final class AnisetteService {
                 }
                 current.lastServer = "本地生成"
                 store.write(current, to: stateKey)
+                if let reference, !Self.sameDeviceIdentity(result.data, reference) {
+                    LogStore.shared.warn("本地 Anisette 的设备身份与登录时不一致（登录用的是远程节点？），拒绝用于续期")
+                    throw IdentityMismatch(message: Self.identityMismatchMessage())
+                }
                 rememberAnisette(result.data, identity: identity, scope: scope)
                 LogStore.shared.info("Anisette 本地生成成功（未走远程节点）")
                 return result.data
             } catch {
-                // 用户取消：直接透传，不重试、不本地化成网络错误，让登录页干净退出。
+                // 身份不一致与用户取消一样，直接透传：重试换出来的还是同一身份，没有意义。
+                if error is IdentityMismatch { throw error }
                 if error is CancellationError || Task.isCancelled { throw error }
                 // ADI 失效：清掉本地 blob 空手重试一次（与远程分支同策略）。
                 if Self.isReprovisionError(error), blob != nil, attempt == 0 {
@@ -366,18 +450,20 @@ final class AnisetteService {
         throw SLToolError.message("本地 Anisette 生成失败")
     }
 
-    private func fetchRemote(identity: String, scope: Scope, settings: Settings) async throws -> AnisetteData {
+    private func fetchRemote(identity: String, scope: Scope, settings: Settings, reference: AnisetteData? = nil) async throws -> AnisetteData {
         let addresses = await resolveAddresses(settings: settings)
         guard !addresses.isEmpty else { throw SLToolError.message("没有可用的 Anisette 服务器") }
 
         let pinned = !settings.pinnedAnisetteServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        // 有身份锚（reference）时不能用 pinned 的 3 次重试预算卡住在不匹配的节点上：
+        // 身份不匹配的节点一次就会跳过，不会重复请求。
         let attempts = pinned ? addresses : Array(addresses.prefix(autoAttemptLimit))
         let headers = Self.makeHeaders(settings: settings)
 
         var current = state
         current.servers = addresses
 
-        LogStore.shared.info("Anisette：本次使用 \(attempts.count) 台（共 \(addresses.count) 台）\(headers == nil ? "" : "，已应用客户端信息覆盖")")
+        LogStore.shared.info("Anisette：本次使用 \(attempts.count) 台（共 \(addresses.count) 台）\(headers == nil ? "" : "，已应用客户端信息覆盖")\(reference == nil ? "" : "，需与登录身份一致")")
 
         // 没有任何一台候选节点在本机配置过 ADI 时，每台都要先由本机直连 Apple 完成
         // provisioning（lookup → SPIM → CPIM）。Apple 连不上时换多少台节点结果都一样，
@@ -392,6 +478,7 @@ final class AnisetteService {
         }
 
         var lastError: Error?
+        var identityMismatch: AnisetteData?
         attemptsLoop: for (index, address) in attempts.enumerated() {
             guard let url = URL(string: address) else { continue }
             if index > 0 {
@@ -416,6 +503,15 @@ final class AnisetteService {
                                                                      headers: headers)
                     if let newBlob = result.newAdiBlob {
                         current.blobs[address] = newBlob.base64EncodedString()
+                    }
+                    if let reference, !Self.sameDeviceIdentity(result.data, reference) {
+                        // 这台节点的设备身份与登录时不一致（换了节点 / 重新 provisioning /
+                        // 客户端信息被改过）。同一节点重试拿到的还是同一身份，直接跳过换下一台；
+                        // 把新 blob 存下来让这台节点之后身份稳定，但不当"上次成功节点"。
+                        LogStore.shared.warn("Anisette 节点 \(url.host ?? address) 的设备身份与登录时不一致，跳过该节点继续找同一身份")
+                        if result.newAdiBlob != nil { store.write(current, to: stateKey) }
+                        identityMismatch = result.data
+                        break
                     }
                     current.lastServer = address
                     store.write(current, to: stateKey)
@@ -459,6 +555,11 @@ final class AnisetteService {
             }
         }
 
+        // 所有可用节点都拿不到登录时那台设备的指纹：明确报身份不一致，
+        // 不要退而求其次用另一台设备的指纹去刷新票据（那只会换来 -29004）。
+        if identityMismatch != nil {
+            throw IdentityMismatch(message: Self.identityMismatchMessage())
+        }
         // 所有节点都失败：对齐 SideStore syncOnFailureIfNeeded，触发一次节点列表刷新，
         // 让下次重试能拿到新节点（15 分钟限流，避免密集失败时反复打列表接口）。
         await refreshCatalogOnFailure(settings: settings)

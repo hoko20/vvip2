@@ -61,6 +61,10 @@ final class AuthService {
         LogStore.shared.info("开始登录 \(trimmed)（Xcode \(settings.xcodeVersion)）")
         do {
             let auth = try await attempt(anisette)
+            // 记下这张 GrandSlam 票据绑定在哪台 Anisette 设备身份上：
+            // 之后续期刷新票据必须用同一 machineID，否则会被 Apple 判 -29004。
+            AnisetteService.shared.recordTicketIdentity(appleID: trimmed,
+                                                        machineID: auth.session.anisetteData.machineID)
             let (requests, callbacks) = metrics.snapshot()
             LogStore.shared.info("登录成功：\(auth.account.appleID) · 认证请求 \(requests) 次 / 2FA 回调 \(callbacks) 次")
             return (auth.account, auth.session)
@@ -96,7 +100,19 @@ final class AuthService {
     /// 已被拒绝过的数据。真正的省请求手段在上层（`AppModel.renewedAccount` 的节流）。
     func verify(account: Account, session: Session, settings: Settings) async throws -> (account: Account, session: Session) {
         portal = Self.makePortal(settings: settings)
-        let anisette = try await AnisetteService.shared.fetch(settings: settings, scope: .verify)
+        // 与续期一致：以票据绑定的 machineID 为准，避免 session 里的 anisette
+        // 被历史操作换成别的节点身份后校验被 Apple 误判 1100。
+        var reference = session.anisetteData
+        if let bound = AnisetteService.shared.ticketMachineID(for: account.appleID) {
+            let current = reference.machineID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if current.caseInsensitiveCompare(bound) != .orderedSame {
+                LogStore.shared.warn("校验：会话里的 Anisette 身份与登录票据绑定的不一致，按票据绑定的身份对齐")
+                reference.machineID = bound
+            }
+        }
+        let anisette = try await AnisetteService.shared.fetch(settings: settings,
+                                                              scope: .verify,
+                                                              matching: reference)
 
         var renewed = session
         renewed.anisetteData = anisette
@@ -123,6 +139,18 @@ final class AuthService {
     func renew(account: Account, session: Session, settings: Settings) async throws -> (account: Account, session: Session) {
         portal = Self.makePortal(settings: settings)
 
+        // 续期要用的设备身份锚点：优先取「票据绑定时记录的 machineID」，
+        // 因为 session.anisetteData 可能已被历史操作换成了别的节点身份。
+        // 拿错身份去刷新 GrandSlam 票据，Apple 会直接判 -29004 environment mismatch。
+        var reference = session.anisetteData
+        if let bound = AnisetteService.shared.ticketMachineID(for: account.appleID) {
+            let current = reference.machineID.trimmingCharacters(in: .whitespacesAndNewlines)
+            if current.caseInsensitiveCompare(bound) != .orderedSame {
+                LogStore.shared.warn("会话里的 Anisette 身份与登录票据绑定的不一致，按票据绑定的身份重新对齐")
+                reference.machineID = bound
+            }
+        }
+
         // ★ 根因修复（对齐 SideStore / LS 二合一）：
         // 一份 Anisette 一旦参与过一次失败的认证，Apple 会把「这次设备指纹 + 认证会话」
         // 临时拉黑，后续 -22411 / -22410 都是对同一份指纹的连环拒绝。旧实现把同一份
@@ -134,7 +162,10 @@ final class AuthService {
         // 只在失败时换，正常路径零额外请求；不清磁盘 ADI（不重新 provisioning），
         // 所以后台续签不依赖「必须连上节点」，失败换指纹也不要求用户输入验证码。
         func freshAnisette() async throws -> AnisetteData {
-            try await AnisetteService.shared.fetch(settings: settings, scope: .renew, forceFresh: true)
+            try await AnisetteService.shared.fetch(settings: settings,
+                                                    scope: .renew,
+                                                    forceFresh: true,
+                                                    matching: reference)
         }
         func isFingerprintRejected(_ error: Error) -> Bool {
             guard let code = Self.serverErrorCode(error) else { return false }
@@ -143,50 +174,70 @@ final class AuthService {
             return code == -22421 || code == -22410
         }
 
-        var anisette = try await AnisetteService.shared.fetch(settings: settings, scope: .renew)
-
-        // 1) 先用「Anisette + 原令牌」真校验一次（对齐手动「校验」）。
-        //    探活只试一次：失败立刻降级，不在同一份指纹上反复送检。
-        //    若判定为指纹被拒，换新指纹再校验一次——即使用户没手动点校验也能自愈。
-        var probe = session
-        probe.anisetteData = anisette
+        // 续期用的 Anisette 必须与登录时同一台设备身份（machineID）。
+        // 否则刷新 GrandSlam 票据会被 Apple 判 -29004 environment mismatch——
+        // 这正是「开了 VPN 能检测节点，但续期/登录仍报环境不匹配」的根因。
+        var identityAligned = true
+        var anisette: AnisetteData
         do {
-            let stillValid = try await Self.withNetworkRetry("令牌续期预检", attempts: 1) {
-                try await portal.fetchAccount(session: probe)
+            anisette = try await AnisetteService.shared.fetch(settings: settings,
+                                                              scope: .renew,
+                                                              matching: reference)
+        } catch let mismatch as AnisetteService.IdentityMismatch {
+            identityAligned = false
+            if CredentialVault.load(preferredAppleID: account.appleID) == nil {
+                LogStore.shared.warn("续期时设备身份与登录时不一致，且本机没有保存密码：\(mismatch.localizedDescription)")
+                throw mismatch
             }
-            LogStore.shared.info("令牌预检通过（新 Anisette）：原令牌仍有效，跳过重登，无需验证码")
-            return (stillValid, probe)
-        } catch {
-            // 限流：立刻停止，别再往下打票据/密码认证（那只会继续消耗配额、延长窗口）。
-            if Self.isRateLimited(error) {
-                LogStore.shared.warn("令牌预检命中 Apple 限流（-22411），停止后续认证请求")
-                throw Self.rateLimitError()
-            }
-            LogStore.shared.warn("令牌续期预检未通过，继续票据/密码重登：\(error.localizedDescription)")
-            // 只对真正的指纹拒绝（-22421/-22410）换指纹重试。
-            // 1100（session has expired）不在这里：换指纹救不了真过期，只会多打一次
-            // 认证请求、加速 Apple 限流，随后照常降级票据/密码链路即可。
-            if isFingerprintRejected(error) {
-                AnisetteService.shared.discardRejected(scope: .renew)
-                if let fresh = try? await freshAnisette() {
-                    anisette = fresh
-                    var retry = session
-                    retry.anisetteData = fresh
-                    do {
-                        let stillValid = try await Self.withNetworkRetry("令牌续期预检(换指纹)", attempts: 1) {
-                            try await portal.fetchAccount(session: retry)
+            LogStore.shared.warn("续期时设备身份与登录时不一致：跳过票据刷新，改用本机保存的密码重新登录并重新绑定设备")
+            anisette = try await AnisetteService.shared.fetch(settings: settings, scope: .renew)
+        }
+
+        if identityAligned {
+            // 1) 先用「Anisette + 原令牌」真校验一次（对齐手动「校验」）。
+            //    探活只试一次：失败立刻降级，不在同一份指纹上反复送检。
+            //    若判定为指纹被拒，换新指纹再校验一次——即使用户没手动点校验也能自愈。
+            var probe = session
+            probe.anisetteData = anisette
+            do {
+                let stillValid = try await Self.withNetworkRetry("令牌续期预检", attempts: 1) {
+                    try await portal.fetchAccount(session: probe)
+                }
+                LogStore.shared.info("令牌预检通过（新 Anisette）：原令牌仍有效，跳过重登，无需验证码")
+                return (stillValid, probe)
+            } catch {
+                // 限流：立刻停止，别再往下打票据/密码认证（那只会继续消耗配额、延长窗口）。
+                if Self.isRateLimited(error) {
+                    LogStore.shared.warn("令牌预检命中 Apple 限流（-22411），停止后续认证请求")
+                    throw Self.rateLimitError()
+                }
+                LogStore.shared.warn("令牌续期预检未通过，继续票据/密码重登：\(error.localizedDescription)")
+                // 只对真正的指纹拒绝（-22421/-22410）换指纹重试。
+                // 1100（session has expired）不在这里：换指纹救不了真过期，只会多打一次
+                // 认证请求、加速 Apple 限流，随后照常降级票据/密码链路即可。
+                if isFingerprintRejected(error) {
+                    AnisetteService.shared.discardRejected(scope: .renew)
+                    if let fresh = try? await freshAnisette() {
+                        anisette = fresh
+                        var retry = session
+                        retry.anisetteData = fresh
+                        do {
+                            let stillValid = try await Self.withNetworkRetry("令牌续期预检(换指纹)", attempts: 1) {
+                                try await portal.fetchAccount(session: retry)
+                            }
+                            LogStore.shared.info("令牌预检通过（换指纹后）：原令牌仍有效，无需验证码")
+                            return (stillValid, retry)
+                        } catch {
+                            LogStore.shared.warn("换指纹后令牌预检仍未通过，继续票据/密码重登：\(error.localizedDescription)")
                         }
-                        LogStore.shared.info("令牌预检通过（换指纹后）：原令牌仍有效，无需验证码")
-                        return (stillValid, retry)
-                    } catch {
-                        LogStore.shared.warn("换指纹后令牌预检仍未通过，继续票据/密码重登：\(error.localizedDescription)")
                     }
                 }
             }
         }
 
-        // 2) 长效票据续期：免密码、免验证码。票据刷新同样带指纹，被拒就换一份重试一次。
-        if session.hasGrandSlamTicket {
+        // 2) 长效票据续期：免密码、免验证码。票据刷新同样带指纹，被拒就换一份同身份重试一次。
+        var ticketFailure: String?
+        if identityAligned, session.hasGrandSlamTicket {
             do {
                 let renewed = try await Self.withNetworkRetry("长效票据续期") {
                     try await portal.refreshSession(session,
@@ -194,6 +245,8 @@ final class AuthService {
                                                     xcodeVersion: settings.xcodeVersion)
                 }
                 LogStore.shared.info("长效票据续期成功（免密码、免验证码）")
+                AnisetteService.shared.recordTicketIdentity(appleID: account.appleID,
+                                                            machineID: renewed.anisetteData.machineID)
                 return (account, renewed)
             } catch {
                 // 限流：票据刷新返回 -22411 时不再换指纹重试，也不再降级密码重登。
@@ -201,8 +254,16 @@ final class AuthService {
                     LogStore.shared.warn("长效票据续期命中 Apple 限流（-22411），停止后续认证请求")
                     throw Self.rateLimitError()
                 }
-                LogStore.shared.warn("长效票据续期失败，降级为密码重登：\(error.localizedDescription)")
-                if isFingerprintRejected(error) || AuthService.isSessionExpired(error) {
+                if Self.isEnvironmentMismatch(error) {
+                    ticketFailure = "Apple 判定当前 Anisette 设备环境与票据绑定的不一致（-29004）"
+                    LogStore.shared.warn("长效票据续期被判环境不匹配（-29004），降级为密码重登：\(error.localizedDescription)")
+                } else {
+                    ticketFailure = error.localizedDescription
+                    LogStore.shared.warn("长效票据续期失败，降级为密码重登：\(error.localizedDescription)")
+                }
+                // -29004（环境不匹配）也换一份同身份的新 OTP 再试一次：
+                // 节点上的旧数据可能已过期或被 Apple 判环境漂移，同身份刷新后常能直接通过。
+                if isFingerprintRejected(error) || Self.isEnvironmentMismatch(error) || AuthService.isSessionExpired(error) {
                     AnisetteService.shared.discardRejected(scope: .renew)
                     if let fresh = try? await freshAnisette() {
                         anisette = fresh
@@ -213,6 +274,8 @@ final class AuthService {
                                                                 xcodeVersion: settings.xcodeVersion)
                             }
                             LogStore.shared.info("长效票据续期成功（换指纹后）")
+                            AnisetteService.shared.recordTicketIdentity(appleID: account.appleID,
+                                                                        machineID: renewed.anisetteData.machineID)
                             return (account, renewed)
                         } catch {
                             LogStore.shared.warn("换指纹后长效票据续期仍失败：\(error.localizedDescription)")
@@ -223,6 +286,15 @@ final class AuthService {
         }
 
         guard let saved = CredentialVault.load(preferredAppleID: account.appleID) else {
+            if let ticketFailure {
+                // 有长效票据但不被 Apple 接受（-29004 等）：与「没有票据」区分开，
+                // 否则用户看到「没有可用的长效票据」会以为是存档坏了。
+                throw SLToolError.message("""
+                自动续期未成功：\(ticketFailure)。
+                本机没有保存密码，无法静默重新登录。请到「设置 → 账号与授权」用同一 Apple ID 重新登录一次并完成验证码，
+                登录时凭据会自动保存到本机，之后过期就能自动续期。账号、证书和已安装应用都不会丢。
+                """)
+            }
             throw SLToolError.message("""
             Apple 会话已过期，本机没有可用的长效票据，也没有保存密码。
             请到「设置 → 账号与授权」用同一 Apple ID 重新登录一次并完成验证码，
@@ -242,6 +314,9 @@ final class AuthService {
                                               verificationHandler: nil)
             }
             LogStore.shared.info("静默续期成功：\(auth.account.appleID)")
+            // 密码重登会以当前 Anisette 身份重新绑定票据，更新锚点。
+            AnisetteService.shared.recordTicketIdentity(appleID: saved.appleID,
+                                                        machineID: auth.session.anisetteData.machineID)
             return (auth.account, auth.session)
         } catch {
             if Self.isRateLimited(error) {
@@ -261,6 +336,8 @@ final class AuthService {
                                                           verificationHandler: nil)
                         }
                         LogStore.shared.info("静默续期成功（换指纹后）：\(auth.account.appleID)")
+                        AnisetteService.shared.recordTicketIdentity(appleID: saved.appleID,
+                                                                    machineID: auth.session.anisetteData.machineID)
                         return (auth.account, auth.session)
                     } catch {
                         LogStore.shared.warn("换指纹后静默续期仍失败：\(error.localizedDescription)")
@@ -291,6 +368,16 @@ final class AuthService {
     private static func isAuthRetryable(_ error: Error) -> Bool {
         guard let code = serverErrorCode(error) else { return false }
         return code == -22421 || code == -22410
+    }
+
+    /// Apple 判定「设备环境不匹配」：`-29004`。
+    /// 续期用到的 Anisette 设备身份（machineID / deviceID / 序列号 / 客户端信息）与
+    /// 票据绑定的登录身份不一致时出现；它不是密码错误，也不是限流。
+    /// 同身份刷新一份新 OTP 可能恢复；身份本身变了就只能换回原节点或重新登录。
+    static func isEnvironmentMismatch(_ error: Error) -> Bool {
+        if serverErrorCode(error) == -29004 { return true }
+        let raw = error.localizedDescription
+        return raw.contains("-29004") || raw.localizedCaseInsensitiveContains("environment mismatch")
     }
 
     /// Apple 认证限流：`-22411` = `GrandSlamAuthErrorCodes.rateLimited`，
@@ -335,7 +422,11 @@ final class AuthService {
     /// 既不重复请求节点，也不会拿到登录/校验那几份已被拒绝的数据。
     func freshen(_ session: Session, settings: Settings) async throws -> Session {
         var renewed = session
-        renewed.anisetteData = try await AnisetteService.shared.fetch(settings: settings, scope: .operation)
+        // 必须与登录时同一台设备身份：不同身份的 anisette 换进同一个会话，
+        // Apple 会视为另一台设备（提前 1100 / 之后续期 -29004）。
+        renewed.anisetteData = try await AnisetteService.shared.fetch(settings: settings,
+                                                                       scope: .operation,
+                                                                       matching: session.anisetteData)
         return renewed
     }
 
@@ -420,6 +511,13 @@ final class AuthService {
         // -22411 是服务端限流，不是指纹被拒：换设备信息/换节点无效，还会延长窗口。
         if isRateLimited(error) {
             return rateLimitError()
+        }
+        if isEnvironmentMismatch(error) {
+            return SLToolError.message("""
+            Apple 判定本次请求设备环境不匹配（-29004）：续期用的 Anisette 设备身份与登录时绑定的不一致。
+            请到「设置 → Anisette 服务器」换回登录时用的节点（或取消固定 / 关闭新版设备信息覆盖），
+            或到「设置 → 账号与授权」重新登录一次。
+            """)
         }
         if let code = serverErrorCode(error), code == -22421 || code == -22410 {
             return SLToolError.message("""
