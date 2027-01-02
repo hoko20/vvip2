@@ -120,15 +120,23 @@ struct SIPrimaryButton: View {
     var body: some View {
         Button(action: action) {
             HStack(spacing: 8) {
-                if loading {
-                    ProgressView().controlSize(.small).tint(.white)
-                } else if let systemImage {
-                    Image(systemName: systemImage).font(.system(size: 15, weight: .semibold))
+                // 图标 / 加载指示器固定占位：加载态切换时不改变按钮内容宽度与高度
+                ZStack {
+                    if loading {
+                        ProgressView().controlSize(.small).tint(.white)
+                    } else if let systemImage {
+                        Image(systemName: systemImage).font(.system(size: 14, weight: .semibold))
+                    }
                 }
-                Text(title).font(.system(size: 14.5, weight: .semibold))
+                .frame(width: 18, height: 18)
+                Text(title)
+                    .font(.system(size: 13.5, weight: .semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 13)
+            // 固定高度：与底栏左侧「项目配置」按钮严格等高，切换标题/加载态时不会忽大忽小
+            .frame(height: 46)
             .foregroundStyle(.white)
             .background(enabled ? SIPalette.celadon : SIPalette.tertiary,
                         in: RoundedRectangle(cornerRadius: 13, style: .continuous))

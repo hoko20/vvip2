@@ -134,8 +134,9 @@ final class SISigner: ObservableObject {
 
         // 3. 注入 dylib
         let activeDylibs = project.dylibs.filter { $0.enabled && workspace.dylibExists($0) }
-        if project.useLoadControl {
+        if project.useLoadControl && !activeDylibs.isEmpty {
             // LoadControl：只把 SILoader 注入主程序 Mach-O，插件放进 Frameworks 由 Loader 运行时加载。
+            // 没有启用插件时不装配 loader，避免注入一个空壳并触发「缺少 loader」的假失败。
             advance(.inject, "装配 LoadControl（\(activeDylibs.count) 个插件）…")
             try await Self.installLoadControl(project, dylibs: activeDylibs, appURL: appURL)
         } else if !activeDylibs.isEmpty {
@@ -167,12 +168,9 @@ final class SISigner: ObservableObject {
             case .sltool:
                 try await SISltoolFallback.sign(appURL: appURL, project: project)
             }
-
-            // 4.5 备用：签名完成后再用 SLtool 自身证书重签一次
-            if workspace.index.useSLtoolResign, project.signingSource != .sltool {
-                advance(.sign, "备用：用 SLtool 自身证书重签…")
-                try await SISltoolFallback.sign(appURL: appURL, project: project)
-            }
+            // 这里不再追加「用 SLtool 自身证书重签」的备用步骤：
+            // 它曾由全局开关触发，即使项目明确选了导入的证书也会被覆盖成 SLtool 账号证书，
+            // 还会因为要连设备拉 UDID 而在未开隧道时把整个签名流程打断。
         } else if project.configOnlyNoSign {
             advance(.sign, "仅修改配置：跳过签名，移除旧签名…")
             Self.stripSignature(in: appURL)
@@ -763,7 +761,7 @@ final class SISigner: ObservableObject {
                                            appURL: URL) async throws {
         guard let loader = SIPaths.bundledLoader,
               FileManager.default.fileExists(atPath: loader.path) else {
-            throw SIError.message("当前安装包不含 LoadControl loader。请用带 loader 的最新版签名注入工具重新签名，或关闭 LoadControl 用经典注入。")
+            throw SIError.message("当前 SLtool 包内缺少 SILoader.dylib（LoadControl loader），无法装配 LoadControl。请在项目配置里开启「直接注入主程序」改用经典注入，或更新到带 loader 的最新版本。")
         }
 
         let fm = FileManager.default

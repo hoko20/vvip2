@@ -66,6 +66,13 @@ final class SIWorkspace: ObservableObject {
             return
         }
         index = decoded
+        // 旧版遗留的全局「备用重签（签完再用 SLtool 账号证书覆盖）」已废弃：
+        // 它曾让明确选了导入证书的项目仍被 SLtool 证书覆盖并在未开隧道时打断签名。
+        // 这里把旧索引里残留的 true 清掉并落盘，避免继续误导。
+        if index.useSLtoolResign {
+            index.useSLtoolResign = false
+            save()
+        }
     }
 
     private func save() {
@@ -704,11 +711,6 @@ final class SIWorkspace: ObservableObject {
 
     func setDefaultSigningSource(_ source: SISigningSource) {
         index.defaultSigningSource = source
-        save()
-    }
-
-    func setUseSLtoolResign(_ on: Bool) {
-        index.useSLtoolResign = on
         save()
     }
 

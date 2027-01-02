@@ -386,7 +386,8 @@ struct SIWorkspaceIndex: Codable {
     var profiles: [SIProfile] = []
     /// 默认签名来源
     var defaultSigningSource: SISigningSource = .imported
-    /// 备用：签名完成后是否再用 SLtool 自身证书重签一次
+    /// 已废弃：旧版全局「签完再用 SLtool 自身证书重签」开关。仅为兼容旧 index.json 保留，
+    /// 加载时由 SIWorkspace 强制清零，签名流程不再读取它。
     var useSLtoolResign: Bool = false
 }
 
@@ -429,13 +430,31 @@ enum SIPaths {
     static func customEntitlements(_ id: UUID) -> URL {
         projectDir(id).appendingPathComponent("custom_entitlements.plist")
     }
-    /// 内置 LoadControl loader（随 SLtool.app 一起发布，注入目标 IPA 用）
+    /// 内置 LoadControl loader（随 SLtool.app 一起发布，注入目标 IPA 用）。
+    /// CI 把它放在 SLtool.app/Frameworks/ 下，而 `Bundle.url(forResource:)` 不搜 Frameworks，
+    /// 因此必须同时探测 Frameworks 路径，否则开启 LoadControl 会误报「安装包不含 loader」。
     static var bundledLoader: URL? {
-        Bundle.main.url(forResource: "SILoader", withExtension: "dylib")
+        bundledDylib(named: "SILoader")
     }
     /// 内置 FileImportFix（修复自签名 App 文件选择器无响应）
     static var bundledFileImportFix: URL? {
-        Bundle.main.url(forResource: "SIFileImportFix", withExtension: "dylib")
+        bundledDylib(named: "SIFileImportFix")
+    }
+
+    /// 依次在 bundle 资源目录与 SLtool.app/Frameworks/ 内查找随包 dylib。
+    private static func bundledDylib(named name: String) -> URL? {
+        let fm = FileManager.default
+        if let url = Bundle.main.url(forResource: name, withExtension: "dylib"),
+           fm.fileExists(atPath: url.path) {
+            return url
+        }
+        var candidates: [URL] = [
+            Bundle.main.bundleURL.appendingPathComponent("Frameworks/\(name).dylib")
+        ]
+        if let res = Bundle.main.resourceURL {
+            candidates.append(res.appendingPathComponent("Frameworks/\(name).dylib"))
+        }
+        return candidates.first { fm.fileExists(atPath: $0.path) }
     }
     static var loaderTemplate: URL? {
         Bundle.main.url(forResource: "SILoaderConfig", withExtension: "json")

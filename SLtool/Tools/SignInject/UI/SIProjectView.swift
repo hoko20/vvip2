@@ -573,12 +573,13 @@ struct SIProjectView: View {
         GeometryReader { geo in
             ZStack(alignment: .bottomLeading) {
                 if showConfigSheet, let project {
+                    // 透明点击层只负责点外部关闭；不铺黑色半透明遮罩——
+                    // 遮罩在插入/移除时会让整屏黑一下再恢复，看起来像闪屏。
                     Rectangle()
-                        .fill(Color.black.opacity(configPanelBackdropOpacity))
-                        .ignoresSafeArea()
+                        .fill(Color.clear)
                         .contentShape(Rectangle())
+                        .ignoresSafeArea()
                         .onTapGesture { dismissConfigPanel() }
-                        .transition(.opacity)
 
                     configPanel(project, maxHeight: min(640, geo.size.height * 0.76))
                         .padding(.horizontal, 12)
@@ -597,10 +598,6 @@ struct SIProjectView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
         }
         .allowsHitTesting(showConfigSheet)
-    }
-
-    private var configPanelBackdropOpacity: Double {
-        max(0.06, 0.26 - Double(max(0, configPanelDrag)) / 1400)
     }
 
     private func configPanel(_ project: SIProject, maxHeight: CGFloat) -> some View {
@@ -783,11 +780,7 @@ struct SIProjectView: View {
                         SIToggleRow(title: "新插件放在最前",
                                     subtitle: "仅影响之后新导入的插件顺序",
                                     on: Binding(get: { project.newDylibFirst },
-                                                set: { v in update { $0.newDylibFirst = v } }))
-                        SIToggleRow(title: "签完用 SLtool 证书重签",
-                                    subtitle: "备用方案：先按上面证书签，再用 SLtool 账号证书覆盖",
-                                    on: Binding(get: { workspace.index.useSLtoolResign },
-                                                set: { workspace.setUseSLtoolResign($0) }),
+                                                set: { v in update { $0.newDylibFirst = v } }),
                                     divider: false)
                     }
                 }
@@ -1047,7 +1040,6 @@ struct SIProjectView: View {
                     infoRow("加载方式", project.useLoadControl ? "LoadControl" : "经典注入")
                     infoRow("崩溃自愈", project.crashSelfHeal ? "开启" : "关闭")
                     infoRow("签名来源", project.signingSource.title)
-                    infoRow("备用重签", workspace.index.useSLtoolResign ? "开启" : "关闭")
                     infoRow("创建时间", Self.dateText(project.createdAt), divider: false)
 
                     Button {
@@ -1173,11 +1165,14 @@ struct SIProjectView: View {
                     HStack(spacing: 6) {
                         Image(systemName: "slider.horizontal.3")
                             .font(.system(size: 13, weight: .semibold))
+                            .frame(width: 16, height: 16)
                         Text("项目配置")
                             .font(.system(size: 13.5, weight: .semibold))
+                            .lineLimit(1)
                     }
                     .padding(.horizontal, 14)
-                    .padding(.vertical, 13)
+                    // 与右侧主按钮同高（46pt），并排时始终协调一致
+                    .frame(height: 46)
                     .foregroundStyle(SIPalette.celadonDeep)
                     .background(SIPalette.celadonSoft, in: RoundedRectangle(cornerRadius: 13, style: .continuous))
                     .overlay(

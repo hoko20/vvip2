@@ -12,10 +12,10 @@ enum SISltoolFallback {
     /// 用 SLtool 自身账号证书给解包后的 .app 重签。
     static func sign(appURL: URL, project: SIProject) async throws {
         guard let account = (try? Store.shared.read(AccountState.self, from: "account")) else {
-            throw SIError.message("备用自签需要先在 SLtool 登录 Apple ID。当前没有可用账号。")
+            throw SIError.message("使用 SLtool 账号签名需要先在 SLtool 登录 Apple ID。当前没有可用账号。")
         }
         guard let pairing = PairingService.shared.current else {
-            throw SIError.message("备用自签需要配对文件。请先在 SLtool 设置里导入。")
+            throw SIError.message("使用 SLtool 账号签名需要配对文件。请先在 SLtool 设置里导入。")
         }
         let settings = (try? Store.shared.read(Settings.self, from: "settings")) ?? Settings()
 
@@ -46,6 +46,6 @@ enum SISltoolFallback {
                                              team: account.team,
                                              keyStore: keyStore,
                                              profiles: [profile])
-        LogStore.shared.info("[SignInject] 备用：已用 SLtool 自身证书重签 \(bundleID)")
+        LogStore.shared.info("[SignInject] 已用 SLtool 账号证书签名 \(bundleID)")
     }
 }
